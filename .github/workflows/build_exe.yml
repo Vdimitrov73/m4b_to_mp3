@@ -11,6 +11,10 @@ on:
         description: 'Version tag to build (e.g. v1.0.0)'
         required: true
 
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
 jobs:
   build:
     runs-on: windows-latest
@@ -34,10 +38,18 @@ jobs:
       - name: Install dependencies
         run: |
           python -m pip install --upgrade pip
-          pip install pyinstaller
+          pip install pyinstaller==6.22.3
 
-      # ── 4. Patch version.txt and AppxManifest.xml ─────────────────────────
-      - name: Patch version files
+      # ── 4. Validate release tag ───────────────────────────────────────────
+      - name: Validate release tag
+        shell: pwsh
+        run: |
+          if (-not ($env:RELEASE_TAG -match '^v\d+\.\d+\.\d+$')) {
+            throw "Invalid release tag '$env:RELEASE_TAG'. Expected vMAJOR.MINOR.PATCH (e.g. v1.0.0)."
+          }
+
+      # ── 5. Patch version.txt ──────────────────────────────────────────────
+      - name: Patch version.txt
         shell: pwsh
         run: |
           $tag = "${{ env.RELEASE_TAG }}".TrimStart("v")
@@ -46,8 +58,14 @@ jobs:
           $vs = "$($parts[0]).$($parts[1]).$($parts[2]).0"
           (Get-Content version.txt) -replace "\(\d+, \d+, \d+, \d+\)", "($v)" | Set-Content version.txt
           (Get-Content version.txt) -replace "\d+\.\d+\.\d+\.0", "$vs" | Set-Content version.txt
+          if (-not (Select-String -Path version.txt -Pattern "($v)" -SimpleMatch)) {
+            throw "version.txt patch failed: expected tuple '($v)' not found."
+          }
+          if (-not (Select-String -Path version.txt -Pattern $vs -SimpleMatch)) {
+            throw "version.txt patch failed: expected version string '$vs' not found."
+          }
 
-      # ── 5. Build the executable ───────────────────────────────────────────
+      # ── 6. Build the executable ───────────────────────────────────────────
       # --onefile   : single self-contained .exe
       # --windowed  : no console window (GUI app)
       # --name      : output filename
@@ -60,7 +78,7 @@ jobs:
             --version-file version.txt `
             inaudible_batch.py
 
-      # ── 6. Bundle into a zip ──────────────────────────────────────────────
+      # ── 7. Bundle into a zip ──────────────────────────────────────────────
       - name: Create release ZIP
         shell: pwsh
         run: |
@@ -73,11 +91,12 @@ jobs:
           Copy-Item README.md                 release_staging\
           Copy-Item INSTALL.md                release_staging\
           Copy-Item CHANGELOG.md              release_staging\
+          Copy-Item LICENSE                   release_staging\
 
           Compress-Archive -Path release_staging\* -DestinationPath $zipName
           echo "ZIP_NAME=$zipName" >> $env:GITHUB_ENV
 
-      # ── 7. Compute SHA-256 ────────────────────────────────────────────────
+      # ── 8. Compute SHA-256 ────────────────────────────────────────────────
       - name: Compute SHA-256
         id: hash
         shell: pwsh
@@ -86,7 +105,7 @@ jobs:
           echo "sha256=$hash" >> $env:GITHUB_OUTPUT
           echo "SHA-256: $hash"
 
-      # ── 8. Create GitHub Release ──────────────────────────────────────────
+      # ── 9. Create GitHub Release ──────────────────────────────────────────
       - name: Create GitHub Release
         uses: softprops/action-gh-release@v2
         with:

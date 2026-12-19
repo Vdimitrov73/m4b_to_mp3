@@ -33,7 +33,7 @@ warning, no Python required, and updates automatically.
 
 ## Option C — Python (run from source)
 
-1. Install **Python 3.9 or later** from [python.org/downloads](https://www.python.org/downloads/)
+1. Install **Python 3.11 or later** from [python.org/downloads](https://www.python.org/downloads/)
    — check **"Add Python to PATH"** before clicking Install
 2. Download and extract the **[source ZIP](https://gitlab.com/vdimitrov_73/m4b_to_mp3/-/archive/main/m4b_to_mp3-main.zip)**
 3. Open a Command Prompt in the extracted folder and run:

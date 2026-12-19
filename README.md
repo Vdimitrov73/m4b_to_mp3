@@ -10,7 +10,7 @@ The main settings with default options:
 - **Bitrate**:
   - Default mode: **Match source** (reads source bitrate via `ffprobe` and uses the nearest standard CBR; falls back to 128k CBR if unavailable).
   - Modes: Match source / CBR / VBR.
-  - CBR: selectable steps (32k–192k, e.g. 32k, 64k, 96k, 128k, 160k, 192k).
+  - CBR: selectable steps (32k, 48k, 64k, 96k, 128k, 160k, 192k).
   - VBR: slider 0–9 (0 = highest quality, 9 = lowest).
 - **Sample rate**:
   - Default: same as source.
@@ -25,7 +25,7 @@ The main settings with default options:
 - **Chapters**:
   - Default: embed MP3 chapters (where ffmpeg/ffprobe exposes them).
   - Option: turn chapter embedding off.
-  - Optional **Split by chapters** creates one MP3 per chapter using the pattern `Name - Chapter N.mp3`.
+  - Optional **Split by chapters** creates one MP3 per chapter named `<base> - <chapter title>.mp3`, falling back to `Chapter N` when the chapter title is missing.
   - If split is requested but no chapter data is available, the file is converted as a single MP3 and a warning is logged.
 - **Metadata**:
   - Copied from the source file (tags + chapters when enabled).
@@ -44,7 +44,7 @@ If a file cannot be converted (for example because it is DRM-protected), a warni
 
 - Windows 10/11.
 - **ffmpeg** for Windows (ffmpeg + ffprobe) — see [INSTALL.md](INSTALL.md) for setup.
-- Python 3.9 or later is only needed for the source/Python install option.
+- Python 3.11 or later is only needed for the source/Python install option.
 
 ## Installation
 
@@ -111,7 +111,7 @@ For each `.m4b` file, the converter:
   - Bitrate:
       - Match source: nearest standard CBR to source bitrate (via ffprobe),
         or 128k CBR if unknown
-      - CBR: selected fixed rate (e.g. 32k, 64k, 96k, 128k, 160k, 192k)
+      - CBR: selected fixed rate (32k, 48k, 64k, 96k, 128k, 160k, 192k)
       - VBR: quality level 0–9
   - Sample rate: same as source, unless overridden
   - Channels: same as source (auto-detect stereo), unless forced mono
@@ -121,4 +121,8 @@ For each `.m4b` file, the converter:
 
 - Saves cover art as a separate JPEG by extracting a frame from the attached picture stream when present.
 
-Existing MP3 or cover files with the same name are overwritten.
+Existing MP3 or cover files are never overwritten: a unique `" (2)"` (or higher) suffix is added to the filename instead.
+
+## License
+
+This project is licensed under the MIT License — see [LICENSE](LICENSE).

@@ -22,7 +22,7 @@ venv/
 ENV/
 build_env/
 
-# ── Local builds (mirrors qimpexp: kept out of git) ────────────────────────────
+# ── Local builds ──────────────────────────────────────────────────────────────
 build_exe.bat
 
 # ── Build artefacts ───────────────────────────────────────────────────────────
@@ -49,5 +49,5 @@ Desktop.ini
 
 # Coding apps
 .claude/*
-.vibe/*
+.vibe/
 !CLAUDE.md
