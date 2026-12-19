@@ -3,6 +3,17 @@
 All notable changes to M4B to MP3 Batch Converter are listed here, newest first.
 
 ---
+## v1.0.6 — 2026-12-19
+
+fix: stop handling, probing reliability, output safety, and packaging hardening (v1.0.6)
+
+- stopping between split chapters now marks the book stopped instead of converted, preserves completed chapters, and fixes the batch summary/progress bar on stop/completion
+- closing the window or clicking Quit mid-conversion terminates the active ffmpeg job and cleans up the partial output
+- probing no longer flashes console windows on Windows; fallback tag parsing only runs when ffprobe fails and no longer overwrites book tags with chapter titles
+- chapters past the source duration are skipped, empty/header-only MP3 outputs are rejected, long output filenames are clamped, cover-art collisions use unique names, and DRM detection ignores the input metadata banner
+- `install_shortcut.py` now writes UTF-16 `.vbs` via a safe temp file with proper escaping, timeout, and verification
+- extracted Tk-free core helpers into `m4b_core.py`; aligned CI guards, MIT `LICENSE` notice/bundling, and docs for Python 3.11+
+
 ## v1.0.5 — 2026-10-06
 
 fix: split-chapter metadata, output collision protection, hardened probing (v1.0.5)
