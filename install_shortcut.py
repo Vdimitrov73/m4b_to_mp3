@@ -9,6 +9,7 @@ with pythonw (no console window) on Windows.
 import os
 import sys
 import subprocess
+import tempfile
 
 try:
     import winreg  # Windows only
@@ -16,6 +17,13 @@ except ImportError:  # pragma: no cover
     winreg = None
 
 SHORTCUT_NAME = "M4B to MP3 Batch Converter.lnk"
+
+
+def _escape_vbs_string(value):
+    """Escape a value for use inside a double-quoted VBS string."""
+    if "\r" in value or "\n" in value:
+        raise ValueError("VBS string values cannot contain carriage returns or newlines")
+    return value.replace('"', '""')
 
 
 def _get_desktop() -> str:
@@ -59,35 +67,47 @@ def create_shortcut():
     # Use Windows Script Host via a temporary .vbs to create the .lnk
     vbs_lines = [
         'Set oWS = WScript.CreateObject("WScript.Shell")',
-        'Set oLink = oWS.CreateShortcut("' + shortcut_path + '")',
-        'oLink.TargetPath = "' + pythonw + '"',
-        'oLink.Arguments = "' + script_path + '"',
-        'oLink.WorkingDirectory = "' + work_dir + '"',
+        'Set oLink = oWS.CreateShortcut("' + _escape_vbs_string(shortcut_path) + '")',
+        'oLink.TargetPath = "' + _escape_vbs_string(pythonw) + '"',
+        'oLink.Arguments = "' + _escape_vbs_string(script_path) + '"',
+        'oLink.WorkingDirectory = "' + _escape_vbs_string(work_dir) + '"',
         'oLink.Description = "M4B to MP3 Batch Converter"',
         'oLink.Save',
     ]
 
     vbs = "\n".join(vbs_lines) + "\n"
 
-    temp_dir = os.environ.get("TEMP", work_dir)
-    vbs_path = os.path.join(temp_dir, "_make_m4b_converter_shortcut.vbs")
-    with open(vbs_path, "w", encoding="utf-8") as fh:
-        fh.write(vbs)
-
-    result = subprocess.run(
-        ["cscript", "//Nologo", vbs_path], capture_output=True, text=True
-    )
-
+    fd, vbs_path = tempfile.mkstemp(suffix=".vbs")
     try:
-        os.remove(vbs_path)
-    except OSError:
-        pass
+        with os.fdopen(fd, "w", encoding="utf-16") as fh:
+            fh.write(vbs)
 
-    if result.returncode == 0:
+        try:
+            result = subprocess.run(
+                ["cscript", "//Nologo", vbs_path],
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                text=True,
+                timeout=30,
+            )
+        except (subprocess.TimeoutExpired, OSError) as exc:
+            print(f"ERROR: Could not run cscript: {exc}")
+            sys.exit(1)
+
+        if result.returncode != 0:
+            print(f"Failed to create shortcut.\n{result.stderr}")
+            sys.exit(1)
+
+        if not os.path.isfile(shortcut_path):
+            print(f"ERROR: Shortcut was not created at {shortcut_path}")
+            sys.exit(1)
+
         print(f"Shortcut created:\n {shortcut_path}")
-    else:
-        print(f"Failed to create shortcut.\n{result.stderr}")
-        sys.exit(1)
+    finally:
+        try:
+            os.remove(vbs_path)
+        except OSError:
+            pass
 
 
 if __name__ == "__main__":
