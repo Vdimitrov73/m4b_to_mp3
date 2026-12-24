@@ -6,20 +6,21 @@ to MP3 using ffmpeg on Windows.
 
 Features:
 - Codec: MP3 (LAME), fixed
-- Bitrate: Match source by default, with options: / 32k / 64k / 96k / 128k CBR / VBR slider
+- Bitrate: Match source by default, with options: 32k / 48k / 64k / 96k / 128k / 160k / 192k CBR / VBR slider
 - Sample rate: same as source by default, can force 44100 / 48000 / 22050 / 16000
 - Channels: same as source (auto-detect stereo) by default, optional mono
 - Chapters: copied where ffmpeg exposes them; can disable chapter embedding
 - Normalize: off by default, optional loudnorm filter (disabled when split-by-chapters)
 - Output filename pattern: Author - Title (default), Title, Title - Author, Author
 - Multithreading: on by default (ffmpeg -threads 0)
-- Optional split by chapters into separate MP3s: "Name - Chapter N" style
+- Optional split by chapters into separate MP3s: "Name - <chapter title>" when a title is present, falling back to "Name - Chapter N"
 
 The main log shows high-level tasks; the detailed ffmpeg output is available via Logs button
 """
 
 import os
 import sys
+import json
 import subprocess
 import threading
 import time
@@ -29,10 +30,11 @@ from tkinter import ttk, filedialog, scrolledtext, messagebox
 
 
 from m4b_core import (
+    APP_VERSION,
     FFMPEG_EXE_DEFAULT,
     FFPROBE_EXE_DEFAULT,
     find_m4b_files,
-    sanitize_filename,
+    format_file_size,
     clamp_filename_base,
     probe_metadata_and_chapters,
     build_output_paths,
@@ -44,6 +46,26 @@ from m4b_core import (
 )
 
 
+def _settings_path():
+    """Return the per-user settings.json path."""
+    appdata = os.environ.get("APPDATA")
+    if appdata:
+        base = os.path.join(appdata, "m4b-converter")
+    else:
+        base = os.path.join(os.path.expanduser("~"), ".m4b-converter")
+    return os.path.join(base, "settings.json")
+
+
+def _format_duration(seconds):
+    """Format seconds as M:SS or H:MM:SS."""
+    seconds = max(0, int(seconds))
+    hours, rem = divmod(seconds, 3600)
+    minutes, secs = divmod(rem, 60)
+    if hours:
+        return "%d:%02d:%02d" % (hours, minutes, secs)
+    return "%d:%02d" % (minutes, secs)
+
+
 # ---------------------------------------------------------------------------
 # GUI
 # ---------------------------------------------------------------------------
@@ -51,12 +73,15 @@ from m4b_core import (
 class ConverterApp(tk.Tk):
     def __init__(self):
         super().__init__()
-        self.title("M4B to MP3 Batch Converter")
+        self.title(f"M4B to MP3 Batch Converter v{APP_VERSION}")
         self.resizable(True, True)
         self.minsize(840, 640)
 
         self._queue        = queue.Queue()
         self._thread       = None
+        self._scan_thread  = None
+        self._scanning     = False
+        self._scan_root    = ""
         self._stop_event   = threading.Event()
         self._files        = []
         self._file_checks  = []   # list of BooleanVar, one per scanned file
@@ -64,9 +89,11 @@ class ConverterApp(tk.Tk):
         self._current_dst  = None   # output path of the running ffmpeg job
 
         # progress state
-        self._overall_total  = 0
-        self._overall_done   = 0
-        self._file_fraction  = 0.0
+        self._overall_total    = 0
+        self._overall_done     = 0
+        self._file_fraction    = 0.0
+        self._batch_start_time = None
+        self._batch_running    = False
 
         # detailed log state
         self._detail_log    = []
@@ -75,7 +102,7 @@ class ConverterApp(tk.Tk):
 
         # audio settings (defaults)
         self._bitrate_mode = tk.StringVar(value="auto")   # auto | cbr | vbr
-        self._cbr_bitrate  = tk.StringVar(value="128k")  # 64k / 128k
+        self._cbr_bitrate  = tk.StringVar(value="128k")  # 32k / 48k / 64k / 96k / 128k / 160k / 192k
         self._vbr_q        = tk.IntVar(value=5)          # 0..9
 
         self._sample_rate  = tk.StringVar(value="source")
@@ -86,12 +113,14 @@ class ConverterApp(tk.Tk):
         self._embed_chapters  = tk.BooleanVar(value=True)
         self._split_chapters  = tk.BooleanVar(value=False)
         self._multithread     = tk.BooleanVar(value=True)
+        self._skip_existing   = tk.BooleanVar(value=False)
 
         self._name_pattern    = tk.StringVar(value="author_title")
         self._progress_mode   = tk.StringVar(value="overall")
         self._progress_text   = tk.StringVar(value="")
 
         self._build_ui()
+        self._load_settings()
         self.protocol("WM_DELETE_WINDOW", self._on_close)
 
     # ------------------------------------------------------------------
@@ -248,6 +277,16 @@ class ConverterApp(tk.Tk):
             toggles, text="Multithreading (ffmpeg)", variable=self._multithread
         ).pack(side=tk.LEFT, padx=(8, 0))
 
+        self._skip_existing_cb = ttk.Checkbutton(
+            toggles, text="Skip existing MP3s", variable=self._skip_existing
+        )
+        self._skip_existing_cb.pack(side=tk.LEFT, padx=(8, 0))
+        ToolTip(
+            self._skip_existing_cb,
+            "Skip files whose output MP3 already exists (> 1 KB).\n"
+            "Only applies to single-file output (not split chapters).",
+        )
+
         # Name pattern row
         names = ttk.Frame(sf)
         names.pack(fill=tk.X, pady=2)
@@ -263,7 +302,8 @@ class ConverterApp(tk.Tk):
         # Scan row — Scan / Select All / Clear All / summary
         r4 = ttk.Frame(self)
         r4.pack(fill=tk.X, **PAD)
-        ttk.Button(r4, text="Scan", command=self._scan).pack(side=tk.LEFT)
+        self._scan_btn = ttk.Button(r4, text="Scan", command=self._scan)
+        self._scan_btn.pack(side=tk.LEFT)
         ttk.Button(r4, text="Select All", command=self._select_all).pack(
             side=tk.LEFT, padx=(6, 0)
         )
@@ -311,12 +351,16 @@ class ConverterApp(tk.Tk):
             fill=tk.X
         )
 
-        # ── File checklist ────────────────────────────────────────────────
-        fl = ttk.LabelFrame(self, text="Files to convert")
-        fl.pack(fill=tk.X, **PAD)
+        # ── Resizable file checklist / main log split ─────────────────────
+        paned = tk.PanedWindow(
+            self, orient=tk.VERTICAL, sashwidth=6, sashrelief=tk.RAISED
+        )
+        paned.pack(fill=tk.BOTH, expand=True, **PAD)
 
-        # Scrollable inner frame for the checkboxes
-        fl_canvas = tk.Canvas(fl, height=90, highlightthickness=0)
+        # Top pane: file checklist (scrollable inner frame for the checkboxes)
+        fl = ttk.LabelFrame(paned, text="Files to convert")
+
+        fl_canvas = tk.Canvas(fl, highlightthickness=0)
         fl_sb     = ttk.Scrollbar(fl, orient=tk.VERTICAL, command=fl_canvas.yview)
         fl_canvas.configure(yscrollcommand=fl_sb.set)
         fl_sb.pack(side=tk.RIGHT, fill=tk.Y)
@@ -338,19 +382,24 @@ class ConverterApp(tk.Tk):
         fl_canvas.bind("<Configure>", _on_canvas_configure)
 
         # Mouse-wheel scrolling inside the checklist
-        def _on_mousewheel(event):
-            fl_canvas.yview_scroll(int(-1 * (event.delta / 120)), "units")
-        fl_canvas.bind("<MouseWheel>", _on_mousewheel)
+        fl_canvas.bind("<MouseWheel>", self._on_checklist_mousewheel)
+        self._check_frame.bind("<MouseWheel>", self._on_checklist_mousewheel)
 
-        # ── Main log (high level) ─────────────────────────────────────────
+        paned.add(fl, minsize=90, height=140)
+
+        # Bottom pane: main log (high level)
+        log_frame = ttk.Frame(paned)
         self._log = scrolledtext.ScrolledText(
-            self, state=tk.DISABLED, height=12, font=("Consolas", 9)
+            log_frame, state=tk.DISABLED, height=12, font=("Consolas", 9)
         )
-        self._log.pack(fill=tk.BOTH, expand=True, **PAD)
+        self._log.pack(fill=tk.BOTH, expand=True)
         self._log.tag_config("ok",   foreground="green")
         self._log.tag_config("err",  foreground="red")
         self._log.tag_config("info", foreground="navy")
         self._log.tag_config("warn", foreground="darkorange")
+
+        paned.add(log_frame, minsize=100)
+        self._paned = paned
 
         # Bottom buttons
         bot = ttk.Frame(self)
@@ -367,6 +416,12 @@ class ConverterApp(tk.Tk):
             side=tk.LEFT, padx=(6, 0)
         )
         ttk.Button(bot, text="Logs…", command=self._open_logs).pack(
+            side=tk.LEFT, padx=(6, 0)
+        )
+        ttk.Button(bot, text="Open Folder", command=self._open_folder).pack(
+            side=tk.LEFT, padx=(6, 0)
+        )
+        ttk.Button(bot, text="About", command=self._show_about).pack(
             side=tk.LEFT, padx=(6, 0)
         )
         ttk.Button(bot, text="Quit", command=self._on_close).pack(side=tk.RIGHT)
@@ -391,7 +446,160 @@ class ConverterApp(tk.Tk):
             self._progress["value"]   = value
             pct = value
 
-        self._progress_text.set("%d%%" % pct)
+        # Overall fraction is used for the ETA regardless of display mode.
+        if self._overall_total > 0:
+            overall_frac = min(
+                1.0, (self._overall_done + self._file_fraction) / self._overall_total
+            )
+        else:
+            overall_frac = 0.0
+
+        text = "%d%%" % pct
+        if self._batch_start_time is not None:
+            elapsed = max(0.0, time.monotonic() - self._batch_start_time)
+            text += "  (Elapsed: %s" % _format_duration(elapsed)
+            if self._batch_running and 0.01 <= overall_frac <= 0.999:
+                eta = elapsed * (1.0 - overall_frac) / overall_frac
+                text += " | ETA: ~%s" % _format_duration(eta)
+            text += ")"
+        self._progress_text.set(text)
+
+    # ------------------------------------------------------------------
+    def _show_about(self):
+        messagebox.showinfo(
+            "About M4B to MP3 Batch Converter",
+            "M4B to MP3 Batch Converter\n"
+            "Version %s\n\n"
+            "Python %s\n"
+            "License: MIT\n\n"
+            "Converts DRM-free .m4b audiobooks to MP3 using the external "
+            "ffmpeg and ffprobe executables."
+            % (APP_VERSION, sys.version.split()[0]),
+            parent=self,
+        )
+
+    def _open_folder(self):
+        root = self._dir_var.get().strip()
+        if not os.path.isdir(root):
+            messagebox.showerror("Error", "Directory not found\n" + root)
+            return
+        try:
+            os.startfile(root)
+        except (OSError, AttributeError) as exc:
+            messagebox.showerror("Error", "Could not open folder:\n%s" % exc)
+
+    # ------------------------------------------------------------------
+    def _load_settings(self):
+        """Load persisted UI settings, ignoring missing/corrupt files."""
+        try:
+            with open(_settings_path(), "r", encoding="utf-8") as fh:
+                data = json.load(fh)
+        except (OSError, ValueError, TypeError):
+            return
+        if not isinstance(data, dict):
+            return
+
+        def _set_str(key, var, allowed=None):
+            val = data.get(key)
+            if isinstance(val, str) and (allowed is None or val in allowed):
+                var.set(val)
+
+        def _set_bool(key, var):
+            val = data.get(key)
+            if isinstance(val, bool):
+                var.set(val)
+
+        _set_str("root_dir", self._dir_var)
+        _set_str("ffmpeg_path", self._ffmpeg_var)
+        _set_str("ffprobe_path", self._ffprobe_var)
+        _set_str("bitrate_mode", self._bitrate_mode, {"auto", "cbr", "vbr"})
+        _set_str(
+            "cbr_bitrate",
+            self._cbr_bitrate,
+            {"32k", "48k", "64k", "96k", "128k", "160k", "192k"},
+        )
+        vbr = data.get("vbr_q")
+        if isinstance(vbr, (int, float)) and not isinstance(vbr, bool):
+            v = max(0, min(9, int(round(vbr))))
+            self._vbr_q.set(v)
+            self._vbr_label.set("VBR mode: %d (lower = higher quality)" % v)
+        _set_str(
+            "sample_rate",
+            self._sample_rate,
+            {"source", "44100", "48000", "22050", "16000"},
+        )
+        _set_bool("auto_stereo", self._auto_stereo)
+        _set_bool("mono", self._mono)
+        _set_bool("normalize", self._normalize)
+        _set_bool("embed_chapters", self._embed_chapters)
+        _set_bool("split_chapters", self._split_chapters)
+        _set_bool("multithread", self._multithread)
+        _set_bool("skip_existing", self._skip_existing)
+        _set_str(
+            "name_pattern",
+            self._name_pattern,
+            {"author_title", "title", "title_author", "author"},
+        )
+        _set_str("progress_mode", self._progress_mode, {"overall", "file"})
+
+        # Re-apply dependent widget states after loading stored values.
+        self._update_channel_state()
+        self._on_normalize_or_split_change()
+
+        geometry = data.get("geometry")
+        if isinstance(geometry, str) and geometry.strip():
+            try:
+                self.geometry(geometry)
+            except tk.TclError:
+                pass
+
+        sash_y = data.get("sash_y")
+        if (
+            isinstance(sash_y, int)
+            and not isinstance(sash_y, bool)
+            and sash_y >= 0
+        ):
+            try:
+                self.update_idletasks()
+                self._paned.sash_place(0, 0, sash_y)
+            except tk.TclError:
+                pass
+
+    def _save_settings(self):
+        """Persist UI settings; failures never prevent closing."""
+        try:
+            data = {
+                "root_dir": self._dir_var.get(),
+                "ffmpeg_path": self._ffmpeg_var.get(),
+                "ffprobe_path": self._ffprobe_var.get(),
+                "bitrate_mode": self._bitrate_mode.get(),
+                "cbr_bitrate": self._cbr_bitrate.get(),
+                "vbr_q": int(self._vbr_q.get()),
+                "sample_rate": self._sample_rate.get(),
+                "auto_stereo": bool(self._auto_stereo.get()),
+                "mono": bool(self._mono.get()),
+                "normalize": bool(self._normalize.get()),
+                "embed_chapters": bool(self._embed_chapters.get()),
+                "split_chapters": bool(self._split_chapters.get()),
+                "multithread": bool(self._multithread.get()),
+                "skip_existing": bool(self._skip_existing.get()),
+                "name_pattern": self._name_pattern.get(),
+                "progress_mode": self._progress_mode.get(),
+            }
+            try:
+                data["geometry"] = self.geometry()
+            except tk.TclError:
+                pass
+            try:
+                data["sash_y"] = int(self._paned.sash_coord(0)[1])
+            except (tk.TclError, IndexError, TypeError, ValueError):
+                pass
+            path = _settings_path()
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            with open(path, "w", encoding="utf-8") as fh:
+                json.dump(data, fh, indent=2)
+        except (OSError, TypeError, ValueError, tk.TclError):
+            pass
 
     # ------------------------------------------------------------------
     def _open_logs(self):
@@ -418,8 +626,10 @@ class ConverterApp(tk.Tk):
 
     def _append_detail(self, text):
         self._detail_log.append(text)
+        trimmed = False
         if len(self._detail_log) > self._DETAIL_LOG_MAX:
             self._detail_log = self._detail_log[-self._DETAIL_LOG_MAX // 2:]
+            trimmed = True
         if (
             self._detail_text is not None
             and self._detail_window is not None
@@ -427,6 +637,19 @@ class ConverterApp(tk.Tk):
         ):
             self._detail_text.config(state=tk.NORMAL)
             self._detail_text.insert(tk.END, text)
+            if trimmed:
+                # Keep the Tk widget bounded too: drop the oldest lines so it
+                # retains roughly the newest half (same as _detail_log).
+                keep = self._DETAIL_LOG_MAX // 2
+                try:
+                    widget_lines = int(
+                        self._detail_text.index("end-1c").split(".")[0]
+                    )
+                except (tk.TclError, ValueError):
+                    widget_lines = 0
+                trim_lines = widget_lines - keep
+                if trim_lines > 0:
+                    self._detail_text.delete("1.0", f"{trim_lines}.0")
             self._detail_text.see(tk.END)
             self._detail_text.config(state=tk.DISABLED)
 
@@ -485,21 +708,34 @@ class ConverterApp(tk.Tk):
             self._ffprobe_var.set(f)
 
     # ------------------------------------------------------------------
+    def _on_checklist_mousewheel(self, event):
+        self._fl_canvas.yview_scroll(int(-1 * (event.delta / 120)), "units")
+
     def _populate_checklist(self):
         """Rebuild the file checklist from self._files (all checked by default)."""
         for widget in self._check_frame.winfo_children():
             widget.destroy()
         self._file_checks = []
+        root = self._scan_root or self._dir_var.get().strip()
         for path in self._files:
             var = tk.BooleanVar(value=True)
             self._file_checks.append(var)
+            try:
+                display_path = os.path.relpath(path, root) if root else path
+            except ValueError:
+                display_path = path
+            try:
+                size_text = format_file_size(os.path.getsize(path))
+            except OSError:
+                size_text = "?"
             cb = ttk.Checkbutton(
                 self._check_frame,
-                text=path,
+                text="%s (%s)" % (display_path, size_text),
                 variable=var,
                 command=self._update_summary,
             )
             cb.pack(anchor=tk.W, padx=4, pady=1)
+            cb.bind("<MouseWheel>", self._on_checklist_mousewheel)
         self._fl_canvas.yview_moveto(0)
 
     def _selected_files(self):
@@ -508,16 +744,27 @@ class ConverterApp(tk.Tk):
 
     def _update_summary(self):
         n_total    = len(self._files)
-        n_selected = len(self._selected_files())
+        selected   = self._selected_files()
+        n_selected = len(selected)
         if n_total == 0:
             self._summary_var.set("")
-        elif n_selected == n_total:
-            self._summary_var.set("Found %d .m4b file%s — all selected." % (
-                n_total, "s" if n_total != 1 else ""))
         else:
-            self._summary_var.set("Found %d .m4b file%s — %d selected." % (
-                n_total, "s" if n_total != 1 else "", n_selected))
-        busy = self._thread is not None and self._thread.is_alive()
+            total_size = 0
+            for f in selected:
+                try:
+                    total_size += os.path.getsize(f)
+                except OSError:
+                    pass
+            self._summary_var.set(
+                "Found %d .m4b file%s — %d selected (%s)"
+                % (
+                    n_total,
+                    "s" if n_total != 1 else "",
+                    n_selected,
+                    format_file_size(total_size),
+                )
+            )
+        busy = self._scanning or (self._thread is not None and self._thread.is_alive())
         self._start_btn.config(
             state=tk.NORMAL if (n_selected > 0 and not busy) else tk.DISABLED
         )
@@ -537,12 +784,49 @@ class ConverterApp(tk.Tk):
         if self._thread is not None and self._thread.is_alive():
             messagebox.showinfo("Busy", "Stop the current conversion before scanning.")
             return
+        if self._scanning:
+            return
         root = self._dir_var.get().strip()
         if not os.path.isdir(root):
             messagebox.showerror("Error", "Directory not found\n" + root)
             return
 
-        self._files         = find_m4b_files(root)
+        self._scanning = True
+        self._batch_start_time = None
+        self._scan_btn.config(state=tk.DISABLED)
+        self._start_btn.config(state=tk.DISABLED)
+        self._status_var.set("Scanning...")
+
+        def _scan_worker():
+            try:
+                files = find_m4b_files(root)
+                error = None
+            except Exception as exc:
+                files = []
+                error = exc
+            # Marshal back to the Tk main thread.
+            self.after(0, self._on_scan_done, root, files, error)
+
+        self._scan_thread = threading.Thread(
+            target=_scan_worker, name="m4b-scan", daemon=True
+        )
+        self._scan_thread.start()
+
+    def _on_scan_done(self, root, files, error):
+        """Main-thread callback: populate the checklist from a background scan."""
+        self._scanning = False
+        self._scan_thread = None
+        self._batch_start_time = None
+        self._batch_running = False
+        self._scan_btn.config(state=tk.NORMAL)
+        if error is not None:
+            self._status_var.set("Scan failed.")
+            self._refresh_progressbar()
+            self._log_append("Scan failed: %s\n" % error, "err")
+            self._update_summary()
+            return
+        self._scan_root      = root
+        self._files         = files
         n                   = len(self._files)
         self._overall_total = n
         self._overall_done  = 0
@@ -550,6 +834,7 @@ class ConverterApp(tk.Tk):
         self._refresh_progressbar()
         self._populate_checklist()
         self._update_summary()
+        self._status_var.set("Ready.")
         self._log_append("Scanned: %s\nFound %d .m4b file(s).\n" % (root, n), "info")
         for f in self._files:
             self._log_append("  " + f + "\n")
@@ -593,6 +878,7 @@ class ConverterApp(tk.Tk):
             "embed_chapters": bool(self._embed_chapters.get()),
             "split_chapters": bool(self._split_chapters.get()),
             "multithread":    bool(self._multithread.get()),
+            "skip_existing":  bool(self._skip_existing.get()),
             "name_pattern":   self._name_pattern.get(),
         }
 
@@ -602,6 +888,8 @@ class ConverterApp(tk.Tk):
         self._overall_total = len(selected)
         self._overall_done  = 0
         self._file_fraction = 0.0
+        self._batch_start_time = time.monotonic()
+        self._batch_running = True
         self._refresh_progressbar()
 
         self._thread = threading.Thread(
@@ -616,15 +904,24 @@ class ConverterApp(tk.Tk):
     def _stop(self):
         self._stop_event.set()
         proc = self._current_proc
+        keep_enabled = False
         if proc is not None and proc.poll() is None:
             try:
                 proc.terminate()
             except OSError:
-                pass
+                # terminate() failed — escalate to kill() and keep Stop
+                # enabled if the process is still alive.
+                try:
+                    proc.kill()
+                except OSError:
+                    pass
+                keep_enabled = proc.poll() is None
             self._log_append("Stop requested — terminating current ffmpeg job…\n", "warn")
         else:
             self._log_append("Stop requested.\n", "warn")
-        self._stop_btn.config(state=tk.DISABLED)
+        self._stop_btn.config(
+            state=tk.NORMAL if keep_enabled else tk.DISABLED
+        )
 
     # ------------------------------------------------------------------
     def _on_close(self):
@@ -643,11 +940,14 @@ class ConverterApp(tk.Tk):
                 except Exception:
                     pass
         dst = self._current_dst
-        if dst and os.path.exists(dst):
+        # Only remove the output when the process did not complete successfully
+        # (returncode == 0 means ffmpeg finished and the MP3 is valid).
+        if proc is not None and proc.returncode != 0 and dst and os.path.exists(dst):
             try:
                 os.remove(dst)
             except OSError:
                 pass
+        self._save_settings()
         self.destroy()
 
     # ------------------------------------------------------------------
@@ -675,6 +975,7 @@ class ConverterApp(tk.Tk):
         errors          = []
         successes       = 0
         protected_count = 0
+        skipped_count   = 0
         processed       = 0
 
         for idx, m4b in enumerate(files, start=1):
@@ -687,42 +988,64 @@ class ConverterApp(tk.Tk):
             self._queue.put(("status", "Converting %d/%d: %s" % (idx, total, os.path.basename(m4b))))
 
             processed += 1
-            tags, duration, chapters, source_bitrate, skipped_chapters = probe_metadata_and_chapters(ffmpeg, ffprobe, m4b)
-            for warning in skipped_chapters:
-                self._queue.put(("warn", "  %s\n" % warning))
-            # Inject per-file source bitrate so build_ffmpeg_cmd can use it
-            # when "Match source" (auto) mode is selected.
-            settings["source_bitrate"] = source_bitrate
-            if settings["bitrate_mode"] == "auto":
-                if source_bitrate:
-                    self._queue.put(("info", "  Source bitrate: %dk (match source)\n" % source_bitrate))
-                else:
-                    self._queue.put(("warn", "  Source bitrate unknown (ffprobe unavailable) — using 128k\n"))
-            mp3_path, cover_path, base_name = build_output_paths(
-                m4b, tags, settings["name_pattern"]
-            )
-            if settings["split_chapters"] and bool(chapters):
-                cover_path = unique_path(cover_path)
-            else:
-                # Same tags in one dir (or a previous run) must not silently
-                # overwrite via '-y' (re-runs accumulate " (n)" names).
-                mp3_path = unique_path(mp3_path)
-                cover_path = os.path.splitext(mp3_path)[0] + " cover.jpg"
-                cover_path = unique_path(cover_path)
-            self._queue.put(("info", "  -> %s\n" % mp3_path))
-
-            split = settings["split_chapters"] and bool(chapters)
-
-            if settings["split_chapters"] and not chapters:
-                self._queue.put((
-                    "warn",
-                    "  No chapter data available — converting as single file.\n",
-                ))
-
+            # Per-file copy of settings: probing injects source_bitrate for
+            # "Match source" mode without mutating the dict shared across files.
+            file_settings = dict(settings)
+            mp3_path = None
+            cover_path = None
+            base_name = ""
+            split = False
             chap_files = []
             completed_chaps = []
             file_status = "ok"
             try:
+                tags, duration, chapters, source_bitrate, skipped_chapters = probe_metadata_and_chapters(ffmpeg, ffprobe, m4b)
+                for warning in skipped_chapters:
+                    self._queue.put(("warn", "  %s\n" % warning))
+                # Inject per-file source bitrate so build_ffmpeg_cmd can use it
+                # when "Match source" (auto) mode is selected.
+                file_settings["source_bitrate"] = source_bitrate
+                if file_settings["bitrate_mode"] == "auto":
+                    if source_bitrate:
+                        self._queue.put(("info", "  Source bitrate: %dk (match source)\n" % source_bitrate))
+                    else:
+                        self._queue.put(("warn", "  Source bitrate unknown (ffprobe unavailable) — using 128k\n"))
+                mp3_path, cover_path, base_name = build_output_paths(
+                    m4b, tags, file_settings["name_pattern"]
+                )
+                split = file_settings["split_chapters"] and bool(chapters)
+                if file_settings.get("skip_existing") and not split:
+                    try:
+                        already_exists = (
+                            os.path.isfile(mp3_path)
+                            and os.path.getsize(mp3_path) > 1024
+                        )
+                    except OSError:
+                        already_exists = False
+                    if already_exists:
+                        self._queue.put((
+                            "info",
+                            "  Skipped (already exists): %s\n" % mp3_path,
+                        ))
+                        self._queue.put(("progress", idx))
+                        skipped_count += 1
+                        continue
+                if split:
+                    cover_path = unique_path(cover_path)
+                else:
+                    # Same tags in one dir (or a previous run) must not silently
+                    # overwrite via '-y' (re-runs accumulate " (n)" names).
+                    mp3_path = unique_path(mp3_path)
+                    cover_path = os.path.splitext(mp3_path)[0] + " cover.jpg"
+                    cover_path = unique_path(cover_path)
+                self._queue.put(("info", "  -> %s\n" % mp3_path))
+
+                if file_settings["split_chapters"] and not chapters:
+                    self._queue.put((
+                        "warn",
+                        "  No chapter data available — converting as single file.\n",
+                    ))
+
                 if split:
                     self._queue.put(("info", "  Splitting by %d chapter(s)…\n" % len(chapters)))
                     for chap_idx, start, end, chap_title in chapters:
@@ -742,7 +1065,7 @@ class ConverterApp(tk.Tk):
                             n += 1
                         chap_mp3 = unique_path(chap_mp3)
                         chap_files.append(chap_mp3)
-                        cmd = build_ffmpeg_cmd(ffmpeg, m4b, chap_mp3, settings, start=start, end=end)
+                        cmd = build_ffmpeg_cmd(ffmpeg, m4b, chap_mp3, file_settings, start=start, end=end)
                         chap_duration = max(0.0, end - start)
                         status = self._run_ffmpeg_with_progress(cmd, chap_duration, chap_mp3)
                         # _run_ffmpeg_with_progress already classifies 'stopped'
@@ -758,7 +1081,7 @@ class ConverterApp(tk.Tk):
                         if self._stop_event.is_set() and status != "ok":
                             break
                 else:
-                    cmd = build_ffmpeg_cmd(ffmpeg, m4b, mp3_path, settings)
+                    cmd = build_ffmpeg_cmd(ffmpeg, m4b, mp3_path, file_settings)
                     file_status = self._run_ffmpeg_with_progress(cmd, duration, mp3_path)
 
             except FileNotFoundError:
@@ -776,6 +1099,8 @@ class ConverterApp(tk.Tk):
                     except OSError as e:
                         self._queue.put(("warn",
                             "  Could not delete partial file: %s\n" % e))
+                # Continue with the next file (the bookkeeping below records
+                # the failure and advances progress).
 
             if file_status == "stopped" and chap_files:
                 for cf in chap_files:
@@ -803,16 +1128,20 @@ class ConverterApp(tk.Tk):
 
         failed = max(0, len(errors) - protected_count)
         self._queue.put(("info", "\n--- Batch complete -------------------------------------------\n"))
-        self._queue.put((
-            "info",
+        summary = (
             "  Processed : %d\n"
             "  Converted : %d\n"
             "  Protected : %d (skipped)\n"
             "  Failed    : %d\n"
-            % (processed, successes, protected_count, failed),
-        ))
-        outcome = classify_batch_outcome(processed, successes, errors,
-                                         self._stop_event.is_set())
+            % (processed, successes, protected_count, failed)
+        )
+        if skipped_count:
+            summary += "  Skipped   : %d (already exist)\n" % skipped_count
+        self._queue.put(("info", summary))
+        outcome = classify_batch_outcome(
+            processed - skipped_count, successes, errors,
+            self._stop_event.is_set(),
+        )
         if outcome == "issues":
             self._queue.put(("warn", "\nFiles with issues:\n"))
             for path, reason in errors:
@@ -858,106 +1187,144 @@ class ConverterApp(tk.Tk):
         out_lines       = []
         last_frac       = 0.0
         dropped_warned  = [False]
+        idle_timeout    = 300.0
+        last_output     = time.monotonic()
+        watchdog_stop   = threading.Event()
+
+        def _watchdog():
+            """Daemon idle timer: terminate stalled ffmpeg, then escalate to kill."""
+            while not watchdog_stop.wait(1.0):
+                if time.monotonic() - last_output < idle_timeout:
+                    continue
+                self._queue.put((
+                    "warn",
+                    "  ffmpeg idle for %.0fs with no output — terminating.\n"
+                    % idle_timeout,
+                ))
+                try:
+                    proc.terminate()
+                except Exception as exc:
+                    self._queue.put(("warn", "  Could not terminate ffmpeg: %s\n" % exc))
+                deadline = time.monotonic() + 10.0
+                while time.monotonic() < deadline:
+                    if proc.poll() is not None:
+                        return
+                    time.sleep(0.2)
+                if proc.poll() is None:
+                    try:
+                        proc.kill()
+                        self._queue.put(("warn", "  Hung ffmpeg process killed.\n"))
+                    except Exception as exc:
+                        self._queue.put(("warn", "  Could not kill ffmpeg: %s\n" % exc))
+                return
+
+        threading.Thread(
+            target=_watchdog, name="ffmpeg-idle-watchdog", daemon=True
+        ).start()
 
         try:
-            while True:
-                if self._stop_event.is_set():
-                    try:
-                        proc.terminate()
-                    except Exception:
-                        pass
-                    # fall through: keep draining the pipe so returncode is set
-                line = proc.stdout.readline()
-                if not line:
-                    break
-                line = line.rstrip("\r\n")
-                if not line:
-                    continue
-                out_lines.append(line)
-                if self._queue.qsize() < 500:
-                    self._queue.put(("plain", "    " + line + "\n"))
-                elif not dropped_warned[0]:
-                    dropped_warned[0] = True
-                    self._queue.put(("warn",
-                        "  (log backlog — some ffmpeg lines omitted from the detail view)\n"))
+            try:
+                while True:
+                    if self._stop_event.is_set():
+                        try:
+                            proc.terminate()
+                        except Exception:
+                            pass
+                        # fall through: keep draining the pipe so returncode is set
+                    line = proc.stdout.readline()
+                    last_output = time.monotonic()
+                    if not line:
+                        break
+                    line = line.rstrip("\r\n")
+                    if not line:
+                        continue
+                    out_lines.append(line)
+                    if self._queue.qsize() < 500:
+                        self._queue.put(("plain", "    " + line + "\n"))
+                    elif not dropped_warned[0]:
+                        dropped_warned[0] = True
+                        self._queue.put(("warn",
+                            "  (log backlog — some ffmpeg lines omitted from the detail view)\n"))
 
-                frac = parse_ffmpeg_time(line, duration)
-                if frac is not None and frac - last_frac >= 0.01:
-                    last_frac = frac
-                    self._queue.put(("file_progress", frac))
-        except Exception as exc:
+                    frac = parse_ffmpeg_time(line, duration)
+                    if frac is not None and frac - last_frac >= 0.01:
+                        last_frac = frac
+                        self._queue.put(("file_progress", frac))
+            except Exception as exc:
+                self._current_proc = None
+                self._current_dst  = None
+                try:
+                    proc.terminate()
+                except Exception:
+                    pass
+                self._queue.put(("err", "  ffmpeg read error: %s\n" % exc))
+                self._queue.put(("file_progress", 0.0))
+                _cleanup_partial_output()
+                return "error"
+
+            try:
+                proc.wait(timeout=300)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                try:
+                    proc.wait(timeout=10)
+                except subprocess.TimeoutExpired:
+                    pass
             self._current_proc = None
             self._current_dst  = None
-            try:
-                proc.terminate()
-            except Exception:
-                pass
-            self._queue.put(("err", "  ffmpeg read error: %s\n" % exc))
-            self._queue.put(("file_progress", 0.0))
-            _cleanup_partial_output()
-            return "error"
+            elapsed     = time.time() - t0
+            stderr_text = "\n".join(out_lines)
 
-        try:
-            proc.wait(timeout=300)
-        except subprocess.TimeoutExpired:
-            proc.kill()
-            try:
-                proc.wait(timeout=10)
-            except subprocess.TimeoutExpired:
-                pass
-        self._current_proc = None
-        self._current_dst  = None
-        elapsed     = time.time() - t0
-        stderr_text = "\n".join(out_lines)
+            # Check return code FIRST: if ffmpeg completed successfully, keep the
+            # output even if a stop-request raced past (the kill signal arrived too
+            # late and the output is valid).
+            if proc.returncode == 0:
+                size_ok = bool(dst) and os.path.exists(dst) and os.path.getsize(dst) > 1024
+                if not size_ok:
+                    self._queue.put((
+                        "err",
+                        "  ERROR: ffmpeg exited 0 but output is empty/header-only: %s\n"
+                        % (os.path.basename(dst) if dst else dst),
+                    ))
+                    _cleanup_partial_output()
+                    self._queue.put(("file_progress", 0.0))
+                    return "error"
+                self._queue.put(("ok", "  Done in %.1fs\n" % elapsed))
+                self._queue.put(("file_progress", 1.0))
+                return "ok"
 
-        # Check return code FIRST: if ffmpeg completed successfully, keep the
-        # output even if a stop-request raced past (the kill signal arrived too
-        # late and the output is valid).
-        if proc.returncode == 0:
-            size_ok = bool(dst) and os.path.exists(dst) and os.path.getsize(dst) > 1024
-            if not size_ok:
-                self._queue.put((
-                    "err",
-                    "  ERROR: ffmpeg exited 0 but output is empty/header-only: %s\n"
-                    % (os.path.basename(dst) if dst else dst),
-                ))
-                _cleanup_partial_output()
+            if self._stop_event.is_set():
+                # Remove the partial output file left by the killed process.
+                try:
+                    if dst and os.path.exists(dst):
+                        os.remove(dst)
+                        self._queue.put(("warn", "  Stopped — partial file deleted: %s\n" % os.path.basename(dst)))
+                    else:
+                        self._queue.put(("warn", "  Stopped — no partial file to clean up.\n"))
+                except OSError as exc:
+                    self._queue.put(("warn", "  Stopped — could not delete partial file: %s\n" % exc))
                 self._queue.put(("file_progress", 0.0))
-                return "error"
-            self._queue.put(("ok", "  Done in %.1fs\n" % elapsed))
-            self._queue.put(("file_progress", 1.0))
-            return "ok"
+                return "stopped"
 
-        if self._stop_event.is_set():
-            # Remove the partial output file left by the killed process.
-            try:
-                if dst and os.path.exists(dst):
-                    os.remove(dst)
-                    self._queue.put(("warn", "  Stopped — partial file deleted: %s\n" % os.path.basename(dst)))
-                else:
-                    self._queue.put(("warn", "  Stopped — no partial file to clean up.\n"))
-            except OSError as exc:
-                self._queue.put(("warn", "  Stopped — could not delete partial file: %s\n" % exc))
-            self._queue.put(("file_progress", 0.0))
-            return "stopped"
+            if is_likely_protected(stderr_text):
+                self._queue.put((
+                    "warn",
+                    "  WARNING: Likely DRM-protected — skipped (exit %d, %.1fs)\n"
+                    % (proc.returncode, elapsed),
+                ))
+                self._queue.put(("file_progress", 0.0))
+                _cleanup_partial_output()
+                return "protected"
 
-        if is_likely_protected(stderr_text):
             self._queue.put((
-                "warn",
-                "  WARNING: Likely DRM-protected — skipped (exit %d, %.1fs)\n"
-                % (proc.returncode, elapsed),
+                "err",
+                "  ERROR: ffmpeg failed — exit %d after %.1fs\n" % (proc.returncode, elapsed),
             ))
             self._queue.put(("file_progress", 0.0))
             _cleanup_partial_output()
-            return "protected"
-
-        self._queue.put((
-            "err",
-            "  ERROR: ffmpeg failed — exit %d after %.1fs\n" % (proc.returncode, elapsed),
-        ))
-        self._queue.put(("file_progress", 0.0))
-        _cleanup_partial_output()
-        return "error"
+            return "error"
+        finally:
+            watchdog_stop.set()
 
     # ------------------------------------------------------------------
     def _extract_cover(self, ffmpeg, m4b, cover_path):
@@ -1002,11 +1369,15 @@ class ConverterApp(tk.Tk):
     # ------------------------------------------------------------------
     def _poll_queue(self):
         done = False
+        max_drained = 200
+        drained = 0
         try:
-            while True:
+            while drained < max_drained:
                 msg_type, payload = self._queue.get_nowait()
+                drained += 1
                 if msg_type == "done":
                     self._status_var.set("Done.")
+                    self._batch_running = False
                     self._start_btn.config(state=tk.NORMAL)
                     self._stop_btn.config(state=tk.DISABLED)
                     if self._overall_done >= self._overall_total:
@@ -1036,7 +1407,12 @@ class ConverterApp(tk.Tk):
         except Exception as e:
             print(f"Warning: _poll_queue error: {e}", file=sys.stderr)
         if not done:
-            self.after(100, self._poll_queue)
+            if drained >= max_drained:
+                # Tick budget reached — come back quickly so backlog drains
+                # without starving the Tk event loop.
+                self.after(10, self._poll_queue)
+            else:
+                self.after(100, self._poll_queue)
 
     # ------------------------------------------------------------------
     def _log_append(self, text, tag=None):

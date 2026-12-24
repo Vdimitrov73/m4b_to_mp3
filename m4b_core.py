@@ -13,6 +13,8 @@ import json
 import subprocess
 
 
+APP_VERSION = "1.0.6"
+
 FFMPEG_EXE_DEFAULT = r"C:\ffmpeg\bin\ffmpeg.exe"
 FFPROBE_EXE_DEFAULT = r"C:\ffmpeg\bin\ffprobe.exe"
 
@@ -24,6 +26,26 @@ _KNOWN_TAG_KEYS = {"title", "artist", "author", "album", "album_artist", "perfor
 # ---------------------------------------------------------------------------
 # Helpers
 # ---------------------------------------------------------------------------
+
+
+def format_file_size(num_bytes):
+    """Return a human-readable file size (e.g. '142.3 MB', '1.5 KB').
+
+    Uses 1024-based steps and returns '?' for non-numeric/negative input.
+    """
+    try:
+        size = float(num_bytes)
+    except (TypeError, ValueError):
+        return "?"
+    if size < 0:
+        return "?"
+    if size < 1024:
+        return "%d B" % int(size)
+    for unit in ("KB", "MB", "GB", "TB"):
+        size /= 1024.0
+        if size < 1024 or unit == "TB":
+            return "%.1f %s" % (size, unit)
+    return "%.1f TB" % size
 
 
 def find_m4b_files(root_dir):
@@ -45,8 +67,8 @@ def sanitize_filename(name):
     cleaned = cleaned.strip().rstrip(".")
     if cleaned.upper().split(".", 1)[0] in (
         "CON", "PRN", "AUX", "NUL",
-        "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8", "COM9",
-        "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9",
+        "COM0", "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8", "COM9",
+        "LPT0", "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9",
     ):
         cleaned = "_" + cleaned
     return cleaned or "output"
@@ -64,6 +86,11 @@ def clamp_filename_base(base_dir, base, suffix_len=18):
         budget = 16
     if len(base) > budget:
         base = base[:budget].rstrip(" .")
+    # MAX_PATH boundary: with a very long base_dir the 16-char floor above can
+    # still yield len(base_dir) + 1 + len(base) + suffix_len >= 260. This
+    # helper returns only the filename base, so callers hitting that limit
+    # would need to prefix the full output path with "\\?\" (Windows only,
+    # absolute base_dir only) to bypass MAX_PATH.
     return sanitize_filename(base)
 
 
@@ -294,13 +321,9 @@ def is_likely_protected(text):
         "protected",
         "encryption",
         "encrypted",
-        "invalid data found when processing input",
-        "error reading header",
         "failed to open",
         "unknown format",
         "operation not permitted",
-        "moov atom not found",
-        "could not find codec parameters",
     ]
     if not text:
         return False
