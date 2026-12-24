@@ -13,7 +13,7 @@ import json
 import subprocess
 
 
-APP_VERSION = "1.0.6"
+APP_VERSION = "1.0.7"
 
 FFMPEG_EXE_DEFAULT = r"C:\ffmpeg\bin\ffmpeg.exe"
 FFPROBE_EXE_DEFAULT = r"C:\ffmpeg\bin\ffprobe.exe"

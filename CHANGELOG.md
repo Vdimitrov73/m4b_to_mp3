@@ -3,6 +3,13 @@
 All notable changes to M4B to MP3 Batch Converter are listed here, newest first.
 
 ---
+## [1.0.7] - 2026-12-24
+
+feat: reliability hardening, resizable layout, and UX improvements (v1.0.7)
+
+- **Security & reliability:** hardened `cscript.exe` invocation (`System32` path + `CREATE_NO_WINDOW` + `mkstemp` fd cleanup); `_on_close` no longer deletes completed MP3s; per-file probe/path errors are contained; detail-log Tk widget memory is bounded; `_poll_queue` drains at most 200 messages per tick; added ffmpeg idle watchdog and Stop `kill()` escalation; removed corruption signatures from the DRM heuristic and added `COM0`/`LPT0` reserved-name checks; directory scanning is now asynchronous.
+- **UX & features:** resizable "Files to convert" pane; relative paths with file sizes and total selected size; `Skip existing MP3s` option; `Open Folder` button; elapsed time and ETA display; `About` dialog and version in window title; automatic settings/layout persistence (`%APPDATA%\m4b-converter\settings.json`).
+
 ## v1.0.6 — 2026-12-19
 
 fix: stop handling, probing reliability, output safety, and packaging hardening (v1.0.6)
