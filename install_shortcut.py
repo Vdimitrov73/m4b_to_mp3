@@ -79,16 +79,27 @@ def create_shortcut():
 
     fd, vbs_path = tempfile.mkstemp(suffix=".vbs")
     try:
-        with os.fdopen(fd, "w", encoding="utf-16") as fh:
+        try:
+            fh = os.fdopen(fd, "w", encoding="utf-16")
+        except Exception:
+            # os.fdopen did not take ownership of fd; close it before re-raising.
+            os.close(fd)
+            raise
+        with fh:
             fh.write(vbs)
 
+        cscript = os.path.join(
+            os.environ.get("SystemRoot", r"C:\Windows"), "System32", "cscript.exe"
+        )
         try:
             result = subprocess.run(
-                ["cscript", "//Nologo", vbs_path],
+                [cscript, "//Nologo", vbs_path],
                 stdin=subprocess.DEVNULL,
                 capture_output=True,
                 text=True,
                 timeout=30,
+                cwd=tempfile.gettempdir(),
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
             )
         except (subprocess.TimeoutExpired, OSError) as exc:
             print(f"ERROR: Could not run cscript: {exc}")
