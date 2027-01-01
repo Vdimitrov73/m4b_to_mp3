@@ -51,11 +51,17 @@ def format_file_size(num_bytes):
     return "%.1f TB" % size
 
 
-def find_m4b_files(root_dir):
-    """Return a sorted list of all .m4b files under root_dir (recursive)."""
+def find_m4b_files(root_dir, on_error=None):
+    """Return a sorted list of all .m4b files under root_dir (recursive).
+
+    on_error: optional callback that receives the OSError for each folder
+    that could not be read.
+    """
     results = []
     def _log_walk_error(e):
         print(f"Warning: could not access {e.filename}: {e}", file=sys.stderr)
+        if on_error is not None:
+            on_error(e)
     for dirpath, _dirs, files in os.walk(root_dir, onerror=_log_walk_error):
         for fname in files:
             if fname.lower().endswith(".m4b"):

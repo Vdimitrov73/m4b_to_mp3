@@ -19,8 +19,10 @@ The main log shows high-level tasks; the detailed ffmpeg output is available via
 """
 
 import os
+import re
 import sys
 import json
+import ctypes
 import subprocess
 import threading
 import time
@@ -55,6 +57,20 @@ def _settings_path():
     else:
         base = os.path.join(os.path.expanduser("~"), ".m4b-converter")
     return os.path.join(base, "settings.json")
+
+
+def _restorable_geometry(geometry):
+    """Drop a saved window position whose title bar is on no connected monitor."""
+    m = re.match(r"^(\d+)x(\d+)\+(-?\d+)\+(-?\d+)$", geometry.strip())
+    if not m or not hasattr(ctypes, "windll"):
+        return geometry
+    w, h, x, y = (int(v) for v in m.groups())
+    monitor_from_rect = ctypes.windll.user32.MonitorFromRect
+    monitor_from_rect.restype = ctypes.c_void_p
+    title_bar = (ctypes.c_long * 4)(x, y, x + w, y + 30)   # RECT
+    if monitor_from_rect(ctypes.byref(title_bar), 0):       # MONITOR_DEFAULTTONULL
+        return geometry
+    return "%dx%d" % (w, h)
 
 
 def _format_duration(seconds):
@@ -495,7 +511,7 @@ class ConverterApp(tk.Tk):
         try:
             with open(_settings_path(), "r", encoding="utf-8") as fh:
                 data = json.load(fh)
-        except (OSError, ValueError, TypeError):
+        except (OSError, ValueError, TypeError, RecursionError):
             return
         if not isinstance(data, dict):
             return
@@ -550,7 +566,7 @@ class ConverterApp(tk.Tk):
         geometry = data.get("geometry")
         if isinstance(geometry, str) and geometry.strip():
             try:
-                self.geometry(geometry)
+                self.geometry(_restorable_geometry(geometry))
             except tk.TclError:
                 pass
 
@@ -597,8 +613,10 @@ class ConverterApp(tk.Tk):
                 pass
             path = _settings_path()
             os.makedirs(os.path.dirname(path), exist_ok=True)
-            with open(path, "w", encoding="utf-8") as fh:
+            tmp = path + ".tmp"
+            with open(tmp, "w", encoding="utf-8") as fh:
                 json.dump(data, fh, indent=2)
+            os.replace(tmp, path)
         except (OSError, TypeError, ValueError, tk.TclError):
             pass
 
@@ -664,7 +682,7 @@ class ConverterApp(tk.Tk):
             self._mono_cb.state(["!disabled"])
 
     def _on_normalize_or_split_change(self):
-        """Disable Normalize when Split by chapters is on, and vice-versa."""
+        """Turn off and disable Normalize while Split by chapters is on."""
         if self._split_chapters.get():
             if self._normalize.get():
                 self._normalize.set(False)
@@ -799,21 +817,23 @@ class ConverterApp(tk.Tk):
         self._status_var.set("Scanning...")
 
         def _scan_worker():
+            unreadable = []
             try:
-                files = find_m4b_files(root)
+                files = find_m4b_files(root, on_error=unreadable.append)
                 error = None
             except Exception as exc:
                 files = []
                 error = exc
-            # Marshal back to the Tk main thread.
-            self.after(0, self._on_scan_done, root, files, error)
+            # Tk is only touched from the main thread; _poll_queue picks this up.
+            self._queue.put(("scan_done", (root, files, error, unreadable)))
 
         self._scan_thread = threading.Thread(
             target=_scan_worker, name="m4b-scan", daemon=True
         )
         self._scan_thread.start()
+        self.after(100, self._poll_queue)
 
-    def _on_scan_done(self, root, files, error):
+    def _on_scan_done(self, root, files, error, unreadable=()):
         """Main-thread callback: populate the checklist from a background scan."""
         self._scanning = False
         self._scan_thread = None
@@ -839,6 +859,12 @@ class ConverterApp(tk.Tk):
         self._log_append("Scanned: %s\nFound %d .m4b file(s).\n" % (root, n), "info")
         for f in self._files:
             self._log_append("  " + f + "\n")
+        if unreadable:
+            self._log_append(
+                "Could not read %d folder(s); books inside are not listed:\n" % len(unreadable), "warn"
+            )
+            for exc in unreadable[:20]:
+                self._log_append("  %s\n" % exc.filename, "warn")
         self._start_btn.config(state=tk.NORMAL if n > 0 else tk.DISABLED)
 
     # ------------------------------------------------------------------
@@ -966,7 +992,11 @@ class ConverterApp(tk.Tk):
         self._log.delete("1.0", tk.END)
         self._log.config(state=tk.DISABLED)
         self._detail_log.clear()
-        if self._detail_text is not None:
+        if (
+            self._detail_text is not None
+            and self._detail_window is not None
+            and self._detail_window.winfo_exists()
+        ):
             self._detail_text.config(state=tk.NORMAL)
             self._detail_text.delete("1.0", tk.END)
             self._detail_text.config(state=tk.DISABLED)
@@ -1448,6 +1478,9 @@ class ConverterApp(tk.Tk):
                     self._refresh_progressbar()
                     done = True
                     continue   # drain remaining messages before stopping
+                elif msg_type == "scan_done":
+                    done = True   # set first: a handler error must not keep polling
+                    self._on_scan_done(*payload)
                 elif msg_type == "status":
                     self._status_var.set(payload)
                 elif msg_type == "progress":
@@ -1467,6 +1500,7 @@ class ConverterApp(tk.Tk):
             pass
         except Exception as e:
             print(f"Warning: _poll_queue error: {e}", file=sys.stderr)
+            self._detail_log.append("UI update error: %s\n" % e)   # visible in Logs…
         if not done:
             if drained >= max_drained:
                 # Tick budget reached — come back quickly so backlog drains
