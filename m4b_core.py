@@ -2,8 +2,8 @@
 m4b_core -- Tk-free core logic for the M4B to MP3 batch converter.
 
 File discovery, filename sanitizing, ffprobe/ffmpeg metadata parsing, output
-path building, ffmpeg command construction, progress parsing, and batch
-outcome classification. Deliberately free of any GUI imports so it stays
+path building and unique naming, size formatting, the DRM heuristic, ffmpeg
+command construction, progress parsing, and batch outcome classification. Deliberately free of any GUI imports so it stays
 importable on headless machines (imports only os, sys, json, subprocess).
 """
 
@@ -13,7 +13,7 @@ import json
 import subprocess
 
 
-APP_VERSION = "1.0.7"
+APP_VERSION = "1.0.8"
 
 FFMPEG_EXE_DEFAULT = r"C:\ffmpeg\bin\ffmpeg.exe"
 FFPROBE_EXE_DEFAULT = r"C:\ffmpeg\bin\ffprobe.exe"
