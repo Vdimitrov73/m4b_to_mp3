@@ -12,7 +12,7 @@ on:
         required: true
 
 concurrency:
-  group: release-${{ github.ref }}
+  group: release-${{ github.event.inputs.tag || github.ref_name }}
   cancel-in-progress: false
 
 jobs:
@@ -24,23 +24,7 @@ jobs:
       RELEASE_TAG: ${{ github.event.inputs.tag || github.ref_name }}
 
     steps:
-      # ── 1. Check out source ───────────────────────────────────────────────
-      - name: Check out repository
-        uses: actions/checkout@v4
-
-      # ── 2. Set up Python ──────────────────────────────────────────────────
-      - name: Set up Python
-        uses: actions/setup-python@v5
-        with:
-          python-version: '3.11'
-
-      # ── 3. Install PyInstaller ────────────────────────────────────────────
-      - name: Install dependencies
-        run: |
-          python -m pip install --upgrade pip
-          pip install pyinstaller==6.22.3
-
-      # ── 4. Validate release tag ───────────────────────────────────────────
+      # ── 1. Validate release tag ───────────────────────────────────────────
       - name: Validate release tag
         shell: pwsh
         run: |
@@ -48,11 +32,31 @@ jobs:
             throw "Invalid release tag '$env:RELEASE_TAG'. Expected vMAJOR.MINOR.PATCH (e.g. v1.0.0)."
           }
 
+      # ── 2. Check out source ───────────────────────────────────────────────
+      - name: Check out repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4.4.0
+        with:
+          ref: refs/tags/${{ env.RELEASE_TAG }}
+
+      # ── 3. Set up Python ──────────────────────────────────────────────────
+      - name: Set up Python
+        uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065  # v5.6.0
+        with:
+          python-version: '3.11'
+
+      # ── 4. Install PyInstaller ────────────────────────────────────────────
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install pyinstaller==6.22.3
+
       # ── 5. Patch version.txt ──────────────────────────────────────────────
       - name: Patch version.txt
         shell: pwsh
         run: |
           $tag = "${{ env.RELEASE_TAG }}".TrimStart("v")
+          $app = (Select-String -Path m4b_core.py -Pattern '^APP_VERSION = "(.+)"').Matches[0].Groups[1].Value
+          if ($app -ne $tag) { throw "APP_VERSION '$app' in m4b_core.py does not match tag '$tag'." }
           $parts = $tag.Split(".")
           $v = "$($parts[0]), $($parts[1]), $($parts[2]), 0"
           $vs = "$($parts[0]).$($parts[1]).$($parts[2]).0"
@@ -64,6 +68,10 @@ jobs:
           if (-not (Select-String -Path version.txt -Pattern $vs -SimpleMatch)) {
             throw "version.txt patch failed: expected version string '$vs' not found."
           }
+
+      # ── Import check: a syntax or import error stops the release here ─────
+      - name: Import check
+        run: python -c "import m4b_core, inaudible_batch, install_shortcut"
 
       # ── 6. Build the executable ───────────────────────────────────────────
       # --onefile   : single self-contained .exe
@@ -107,7 +115,7 @@ jobs:
 
       # ── 9. Create GitHub Release ──────────────────────────────────────────
       - name: Create GitHub Release
-        uses: softprops/action-gh-release@v2
+        uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65  # v2.6.2
         with:
           tag_name: ${{ env.RELEASE_TAG }}                                
           name: ${{ env.RELEASE_TAG }}
@@ -118,11 +126,11 @@ jobs:
 
             ### Download
             - **[m4b_to_mp3_${{ env.RELEASE_TAG }}.zip](https://github.com/${{ github.repository }}/releases/download/${{ env.RELEASE_TAG }}/m4b_to_mp3_${{ env.RELEASE_TAG }}.zip)** — Windows standalone bundle (no Python required)
-            - **[install_shortcut.py](https://github.com/${{ github.repository }}/releases/download/${{ env.RELEASE_TAG }}/install_shortcut.py)** — Python users: run once to create a Desktop shortcut
+            - **[install_shortcut.py](https://github.com/${{ github.repository }}/releases/download/${{ env.RELEASE_TAG }}/install_shortcut.py)** — Python users: run once from the extracted source folder to create a Desktop shortcut
 
             **Getting started (no Python):** unzip anywhere, run `inaudible_batch.exe`. Requires ffmpeg — see INSTALL.md.
 
-            **Getting started (Python):** place `inaudible_batch.py` in a folder, run `python install_shortcut.py`.
+            **Getting started (Python):** download and extract the source archive from this release, then run `python install_shortcut.py` in that folder.
 
             ### SmartScreen warning
             Windows may show "Windows protected your PC". Click **More info → Run anyway**.
