@@ -6,7 +6,7 @@ Choose the option that works best for you.
 
 ## Option A — Microsoft Store (recommended)
 
-**[🪟 Get it from the Microsoft Store](https://apps.microsoft.com/search?query=M4B+to+MP3+Batch+Converter&hl=en-US&gl=CA)**
+**[🪟 Get it from the Microsoft Store](https://apps.microsoft.com/detail/9pj26lvjl242)**
 
 The easiest option. Installs cleanly on Windows 10/11 with no SmartScreen
 warning, no Python required, and updates automatically.

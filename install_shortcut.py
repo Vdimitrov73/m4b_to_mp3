@@ -58,6 +58,10 @@ def create_shortcut():
     if not os.path.isfile(script_path):
         print(f"ERROR: Cannot find script at {script_path}")
         sys.exit(1)
+    core_path = os.path.join(os.path.dirname(script_path), "m4b_core.py")
+    if not os.path.isfile(core_path):
+        print(f"ERROR: m4b_core.py must be in the same folder: {core_path}")
+        sys.exit(1)
 
     desktop = _get_desktop()
     shortcut_path = os.path.join(desktop, SHORTCUT_NAME)
@@ -69,7 +73,7 @@ def create_shortcut():
         'Set oWS = WScript.CreateObject("WScript.Shell")',
         'Set oLink = oWS.CreateShortcut("' + _escape_vbs_string(shortcut_path) + '")',
         'oLink.TargetPath = "' + _escape_vbs_string(pythonw) + '"',
-        'oLink.Arguments = "' + _escape_vbs_string(script_path) + '"',
+        'oLink.Arguments = "' + _escape_vbs_string('"%s"' % script_path) + '"',
         'oLink.WorkingDirectory = "' + _escape_vbs_string(work_dir) + '"',
         'oLink.Description = "M4B to MP3 Batch Converter"',
         'oLink.Save',

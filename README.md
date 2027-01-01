@@ -36,7 +36,11 @@ The main settings with default options:
   - Default: enabled (ffmpeg `-threads 0`).
   - Can be turned off for debugging or reproducibility.
 - **Progress display**:
-  - Progress bar can show **Total** progress (all files combined) or **Current file** progress, with a numeric percentage label below it.
+  - Progress bar can show **Total** progress (all files combined) or **Current file** progress, with percentage, elapsed time and ETA below it.
+- **Skip existing MP3s**:
+  - Default: off. When on, a file whose MP3 already exists is not converted again (single-file output only).
+- **Saved settings**:
+  - Paths, options and window layout are saved on close in `%APPDATA%\m4b-converter\settings.json`. Delete that file to reset them.
 
 If a file cannot be converted (for example because it is DRM-protected), a warning is logged and the tool continues with the next file. Stopping the conversion from the GUI cleanly terminates the current `ffmpeg` process and skips to the batch summary.
 
@@ -58,15 +62,17 @@ Three options — see [INSTALL.md](INSTALL.md) for full details.
 
 **Microsoft Store** (recommended):
 Search for **"M4B to MP3 Batch Converter"** in the Microsoft Store app, or
-[click here](https://apps.microsoft.com/search?query=M4B+to+MP3+Batch+Converter&hl=en-US&gl=CA).
+[click here](https://apps.microsoft.com/detail/9pj26lvjl242).
 
 All three options require **ffmpeg** to be installed separately —
 see the [Installing ffmpeg](INSTALL.md#installing-ffmpeg) section in INSTALL.md.
 
 ## Usage
 
-1. Double-click the Desktop shortcut  
-   (or run `pythonw inaudible_batch.py` from the tool folder).
+1. Start the app:
+   - Microsoft Store: open it from the Start menu.
+   - ZIP bundle: run `inaudible_batch.exe`.
+   - Python source: double-click the Desktop shortcut, or run `pythonw inaudible_batch.py`.
 
 2. In the GUI:
 

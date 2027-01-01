@@ -19,8 +19,10 @@ The main log shows high-level tasks; the detailed ffmpeg output is available via
 """
 
 import os
+import re
 import sys
 import json
+import ctypes
 import subprocess
 import threading
 import time
@@ -43,6 +45,7 @@ from m4b_core import (
     build_ffmpeg_cmd,
     parse_ffmpeg_time,
     classify_batch_outcome,
+    run_tracked,
 )
 
 
@@ -54,6 +57,36 @@ def _settings_path():
     else:
         base = os.path.join(os.path.expanduser("~"), ".m4b-converter")
     return os.path.join(base, "settings.json")
+
+
+def _restorable_geometry(geometry):
+    """Drop a saved window position whose title bar is on no connected monitor."""
+    m = re.match(r"^(\d+)x(\d+)\+(-?\d+)\+(-?\d+)$", geometry.strip())
+    if not m or not hasattr(ctypes, "windll"):
+        return geometry
+    w, h, x, y = (int(v) for v in m.groups())
+    monitor_from_rect = ctypes.windll.user32.MonitorFromRect
+    monitor_from_rect.restype = ctypes.c_void_p
+    title_bar = (ctypes.c_long * 4)(x, y, x + w, y + 30)   # RECT
+    if monitor_from_rect(ctypes.byref(title_bar), 0):       # MONITOR_DEFAULTTONULL
+        return geometry
+    return "%dx%d" % (w, h)
+
+
+def _when_unlocked(action, *args, timeout=3.0):
+    """Run a file action, retrying while Windows reports the file as in use.
+
+    A file can stay locked for a moment after ffmpeg exits (handle release,
+    virus scanner). Re-raises the PermissionError after `timeout` seconds.
+    """
+    deadline = time.monotonic() + timeout
+    while True:
+        try:
+            return action(*args)
+        except PermissionError:
+            if time.monotonic() >= deadline:
+                raise
+            time.sleep(0.05)
 
 
 def _format_duration(seconds):
@@ -494,7 +527,7 @@ class ConverterApp(tk.Tk):
         try:
             with open(_settings_path(), "r", encoding="utf-8") as fh:
                 data = json.load(fh)
-        except (OSError, ValueError, TypeError):
+        except (OSError, ValueError, TypeError, RecursionError):
             return
         if not isinstance(data, dict):
             return
@@ -549,7 +582,7 @@ class ConverterApp(tk.Tk):
         geometry = data.get("geometry")
         if isinstance(geometry, str) and geometry.strip():
             try:
-                self.geometry(geometry)
+                self.geometry(_restorable_geometry(geometry))
             except tk.TclError:
                 pass
 
@@ -596,8 +629,10 @@ class ConverterApp(tk.Tk):
                 pass
             path = _settings_path()
             os.makedirs(os.path.dirname(path), exist_ok=True)
-            with open(path, "w", encoding="utf-8") as fh:
+            tmp = path + ".tmp"
+            with open(tmp, "w", encoding="utf-8") as fh:
                 json.dump(data, fh, indent=2)
+            os.replace(tmp, path)
         except (OSError, TypeError, ValueError, tk.TclError):
             pass
 
@@ -663,7 +698,7 @@ class ConverterApp(tk.Tk):
             self._mono_cb.state(["!disabled"])
 
     def _on_normalize_or_split_change(self):
-        """Disable Normalize when Split by chapters is on, and vice-versa."""
+        """Turn off and disable Normalize while Split by chapters is on."""
         if self._split_chapters.get():
             if self._normalize.get():
                 self._normalize.set(False)
@@ -798,21 +833,23 @@ class ConverterApp(tk.Tk):
         self._status_var.set("Scanning...")
 
         def _scan_worker():
+            unreadable = []
             try:
-                files = find_m4b_files(root)
+                files = find_m4b_files(root, on_error=unreadable.append)
                 error = None
             except Exception as exc:
                 files = []
                 error = exc
-            # Marshal back to the Tk main thread.
-            self.after(0, self._on_scan_done, root, files, error)
+            # Tk is only touched from the main thread; _poll_queue picks this up.
+            self._queue.put(("scan_done", (root, files, error, unreadable)))
 
         self._scan_thread = threading.Thread(
             target=_scan_worker, name="m4b-scan", daemon=True
         )
         self._scan_thread.start()
+        self.after(100, self._poll_queue)
 
-    def _on_scan_done(self, root, files, error):
+    def _on_scan_done(self, root, files, error, unreadable=()):
         """Main-thread callback: populate the checklist from a background scan."""
         self._scanning = False
         self._scan_thread = None
@@ -838,6 +875,12 @@ class ConverterApp(tk.Tk):
         self._log_append("Scanned: %s\nFound %d .m4b file(s).\n" % (root, n), "info")
         for f in self._files:
             self._log_append("  " + f + "\n")
+        if unreadable:
+            self._log_append(
+                "Could not read %d folder(s); books inside are not listed:\n" % len(unreadable), "warn"
+            )
+            for exc in unreadable[:20]:
+                self._log_append("  %s\n" % exc.filename, "warn")
         self._start_btn.config(state=tk.NORMAL if n > 0 else tk.DISABLED)
 
     # ------------------------------------------------------------------
@@ -901,6 +944,15 @@ class ConverterApp(tk.Tk):
         self.after(100, self._poll_queue)
 
     # ------------------------------------------------------------------
+    def _track_proc(self, proc):
+        """Record a probe or cover process so Stop and close can terminate it."""
+        self._current_proc = proc
+        if proc is not None and self._stop_event.is_set():
+            try:
+                proc.terminate()
+            except OSError:
+                pass
+
     def _stop(self):
         self._stop_event.set()
         proc = self._current_proc
@@ -944,7 +996,7 @@ class ConverterApp(tk.Tk):
         # (returncode == 0 means ffmpeg finished and the MP3 is valid).
         if proc is not None and proc.returncode != 0 and dst and os.path.exists(dst):
             try:
-                os.remove(dst)
+                _when_unlocked(os.remove, dst, timeout=1.0)
             except OSError:
                 pass
         self._save_settings()
@@ -956,7 +1008,11 @@ class ConverterApp(tk.Tk):
         self._log.delete("1.0", tk.END)
         self._log.config(state=tk.DISABLED)
         self._detail_log.clear()
-        if self._detail_text is not None:
+        if (
+            self._detail_text is not None
+            and self._detail_window is not None
+            and self._detail_window.winfo_exists()
+        ):
             self._detail_text.config(state=tk.NORMAL)
             self._detail_text.delete("1.0", tk.END)
             self._detail_text.config(state=tk.DISABLED)
@@ -977,6 +1033,7 @@ class ConverterApp(tk.Tk):
         protected_count = 0
         skipped_count   = 0
         processed       = 0
+        claimed         = set()   # outputs owned by earlier files in this batch
 
         for idx, m4b in enumerate(files, start=1):
             if self._stop_event.is_set():
@@ -999,12 +1056,19 @@ class ConverterApp(tk.Tk):
             completed_chaps = []
             file_status = "ok"
             try:
-                tags, duration, chapters, source_bitrate, skipped_chapters = probe_metadata_and_chapters(ffmpeg, ffprobe, m4b)
-                for warning in skipped_chapters:
+                tags, duration, chapters, source_bitrate, probe_warnings, sample_rate = probe_metadata_and_chapters(
+                    ffmpeg, ffprobe, m4b,
+                    on_proc=self._track_proc, cancelled=self._stop_event.is_set,
+                )
+                if self._stop_event.is_set():
+                    self._queue.put(("warn", "Stopped by user.\n"))
+                    break
+                for warning in probe_warnings:
                     self._queue.put(("warn", "  %s\n" % warning))
                 # Inject per-file source bitrate so build_ffmpeg_cmd can use it
                 # when "Match source" (auto) mode is selected.
                 file_settings["source_bitrate"] = source_bitrate
+                file_settings["source_sample_rate"] = sample_rate
                 if file_settings["bitrate_mode"] == "auto":
                     if source_bitrate:
                         self._queue.put(("info", "  Source bitrate: %dk (match source)\n" % source_bitrate))
@@ -1015,14 +1079,23 @@ class ConverterApp(tk.Tk):
                 )
                 split = file_settings["split_chapters"] and bool(chapters)
                 if file_settings.get("skip_existing") and not split:
+                    # A name already used by another source in this batch is that
+                    # book's output, not this one's: look at the next " (n)" name.
+                    stem, ext = os.path.splitext(mp3_path)
+                    candidate, n = mp3_path, 2
+                    while os.path.normcase(candidate) in claimed:
+                        candidate = "%s (%d)%s" % (stem, n, ext)
+                        n += 1
                     try:
                         already_exists = (
-                            os.path.isfile(mp3_path)
-                            and os.path.getsize(mp3_path) > 1024
+                            os.path.isfile(candidate)
+                            and os.path.getsize(candidate) > 1024
                         )
                     except OSError:
                         already_exists = False
                     if already_exists:
+                        mp3_path = candidate
+                        claimed.add(os.path.normcase(mp3_path))
                         self._queue.put((
                             "info",
                             "  Skipped (already exists): %s\n" % mp3_path,
@@ -1035,10 +1108,14 @@ class ConverterApp(tk.Tk):
                 else:
                     # Same tags in one dir (or a previous run) must not silently
                     # overwrite via '-y' (re-runs accumulate " (n)" names).
-                    mp3_path = unique_path(mp3_path)
+                    mp3_path = unique_path(mp3_path, claimed)
+                    claimed.add(os.path.normcase(mp3_path))
                     cover_path = os.path.splitext(mp3_path)[0] + " cover.jpg"
                     cover_path = unique_path(cover_path)
-                self._queue.put(("info", "  -> %s\n" % mp3_path))
+                if split:
+                    self._queue.put(("info", "  -> %s (one MP3 per chapter)\n" % os.path.dirname(mp3_path)))
+                else:
+                    self._queue.put(("info", "  -> %s\n" % mp3_path))
 
                 if file_settings["split_chapters"] and not chapters:
                     self._queue.put((
@@ -1048,14 +1125,22 @@ class ConverterApp(tk.Tk):
 
                 if split:
                     self._queue.put(("info", "  Splitting by %d chapter(s)…\n" % len(chapters)))
+                    book_len  = sum(e - s for _i, s, e, _t in chapters) or 1.0
+                    book_done = 0.0
                     for chap_idx, start, end, chap_title in chapters:
                         if self._stop_event.is_set():
                             if file_status == "ok":
                                 file_status = "stopped"
                             break
+                        # Shorten the book part first so the chapter title survives.
+                        part_title = chap_title or ("Chapter %d" % chap_idx)
+                        book_part = clamp_filename_base(
+                            os.path.dirname(mp3_path), base_name,
+                            suffix_len=18 + 3 + min(len(part_title), 60),
+                        )
                         chap_base = clamp_filename_base(
                             os.path.dirname(mp3_path),
-                            "%s - %s" % (base_name, chap_title or ("Chapter %d" % chap_idx)),
+                            "%s - %s" % (book_part, part_title),
                         )
                         chap_mp3 = os.path.join(os.path.dirname(mp3_path), chap_base + ".mp3")
                         n = 2
@@ -1067,7 +1152,11 @@ class ConverterApp(tk.Tk):
                         chap_files.append(chap_mp3)
                         cmd = build_ffmpeg_cmd(ffmpeg, m4b, chap_mp3, file_settings, start=start, end=end)
                         chap_duration = max(0.0, end - start)
-                        status = self._run_ffmpeg_with_progress(cmd, chap_duration, chap_mp3)
+                        status = self._run_ffmpeg_with_progress(
+                            cmd, chap_duration, chap_mp3,
+                            base=book_done / book_len, span=chap_duration / book_len,
+                        )
+                        book_done += chap_duration
                         # _run_ffmpeg_with_progress already classifies 'stopped'
                         # correctly; never downgrade a completed chapter to
                         # 'stopped' (it would get deleted below).
@@ -1093,9 +1182,11 @@ class ConverterApp(tk.Tk):
                 # Count exactly once — the summary block below records the
                 # ('conversion failed') entry when file_status == 'error'.
                 file_status = "error"
-                if not split and mp3_path and os.path.exists(mp3_path):
+                # Only ever delete our own ".part" file, never a finished MP3.
+                partial = mp3_path + ".part" if mp3_path else None
+                if not split and partial and os.path.exists(partial):
                     try:
-                        os.remove(mp3_path)
+                        os.remove(partial)
                     except OSError as e:
                         self._queue.put(("warn",
                             "  Could not delete partial file: %s\n" % e))
@@ -1124,7 +1215,8 @@ class ConverterApp(tk.Tk):
                 errors.append((m4b, "conversion failed"))
             # "stopped" → user-initiated, not counted as error
 
-            self._queue.put(("progress", idx))
+            if file_status != "stopped":
+                self._queue.put(("progress", idx))
 
         failed = max(0, len(errors) - protected_count)
         self._queue.put(("info", "\n--- Batch complete -------------------------------------------\n"))
@@ -1146,6 +1238,8 @@ class ConverterApp(tk.Tk):
             self._queue.put(("warn", "\nFiles with issues:\n"))
             for path, reason in errors:
                 self._queue.put(("err", "  %s\n    (%s)\n" % (path, reason)))
+        elif outcome == "ok" and successes == 0:
+            self._queue.put(("info", "\nNothing converted — every selected file already has an MP3.\n"))
         elif outcome == "ok":
             self._queue.put(("ok", "\nAll files converted successfully.\n"))
         else:
@@ -1153,13 +1247,17 @@ class ConverterApp(tk.Tk):
         # NOTE: "done" is now pushed exactly once, by _worker's finally clause.
 
     # ------------------------------------------------------------------
-    def _run_ffmpeg_with_progress(self, cmd, duration, dst):
+    def _run_ffmpeg_with_progress(self, cmd, duration, dst, base=0.0, span=1.0):
         """Run ffmpeg, stream output to the detail log, and emit progress.
-        dst: output file path — deleted if the job is stopped mid-way to
-             avoid leaving a corrupt partial MP3 on disk.
-        Returns one of: 'ok', 'protected', 'error'.
+        dst: final output path. ffmpeg writes "<dst>.part", which is renamed
+             only after a verified finish and deleted on stop or failure.
+        base, span: share of the book this job covers (split chapters).
+        Returns one of: 'ok', 'stopped', 'protected', 'error'.
         """
         t0 = time.time()
+        final_dst = dst
+        dst = final_dst + ".part"
+        cmd = cmd[:-1] + [dst]
         creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0) if sys.platform == "win32" else 0
         proc = subprocess.Popen(
             cmd,
@@ -1178,11 +1276,14 @@ class ConverterApp(tk.Tk):
             """Remove the incomplete/corrupt output file for this run, if any."""
             try:
                 if dst and os.path.exists(dst):
-                    os.remove(dst)
+                    _when_unlocked(os.remove, dst)
             except OSError as e:
                 self._queue.put(("warn",
                     "  Could not delete partial output %s: %s\n"
                     % (os.path.basename(dst) if dst else dst, e)))
+
+        def _emit_progress(frac):
+            self._queue.put(("file_progress", min(1.0, base + span * frac)))
 
         out_lines       = []
         last_frac       = 0.0
@@ -1249,16 +1350,22 @@ class ConverterApp(tk.Tk):
                     frac = parse_ffmpeg_time(line, duration)
                     if frac is not None and frac - last_frac >= 0.01:
                         last_frac = frac
-                        self._queue.put(("file_progress", frac))
+                        _emit_progress(frac)
             except Exception as exc:
                 self._current_proc = None
                 self._current_dst  = None
+                # Wait for exit: Windows cannot delete a file ffmpeg still has open.
                 try:
                     proc.terminate()
+                    proc.wait(timeout=5)
                 except Exception:
-                    pass
+                    try:
+                        proc.kill()
+                        proc.wait(timeout=5)
+                    except Exception:
+                        pass
                 self._queue.put(("err", "  ffmpeg read error: %s\n" % exc))
-                self._queue.put(("file_progress", 0.0))
+                _emit_progress(0.0)
                 _cleanup_partial_output()
                 return "error"
 
@@ -1279,7 +1386,9 @@ class ConverterApp(tk.Tk):
             # output even if a stop-request raced past (the kill signal arrived too
             # late and the output is valid).
             if proc.returncode == 0:
-                size_ok = bool(dst) and os.path.exists(dst) and os.path.getsize(dst) > 1024
+                # A very short chapter is a valid MP3 well under 1 KB.
+                min_size = 256 if duration and duration < 1.0 else 1024
+                size_ok = os.path.exists(dst) and os.path.getsize(dst) > min_size
                 if not size_ok:
                     self._queue.put((
                         "err",
@@ -1287,32 +1396,39 @@ class ConverterApp(tk.Tk):
                         % (os.path.basename(dst) if dst else dst),
                     ))
                     _cleanup_partial_output()
-                    self._queue.put(("file_progress", 0.0))
+                    _emit_progress(0.0)
+                    return "error"
+                try:
+                    _when_unlocked(os.replace, dst, final_dst, timeout=10.0)
+                except OSError as exc:
+                    self._queue.put(("err", "  ERROR: could not rename finished file: %s\n" % exc))
+                    _cleanup_partial_output()
+                    _emit_progress(0.0)
                     return "error"
                 self._queue.put(("ok", "  Done in %.1fs\n" % elapsed))
-                self._queue.put(("file_progress", 1.0))
+                _emit_progress(1.0)
                 return "ok"
 
             if self._stop_event.is_set():
                 # Remove the partial output file left by the killed process.
                 try:
                     if dst and os.path.exists(dst):
-                        os.remove(dst)
+                        _when_unlocked(os.remove, dst)
                         self._queue.put(("warn", "  Stopped — partial file deleted: %s\n" % os.path.basename(dst)))
                     else:
                         self._queue.put(("warn", "  Stopped — no partial file to clean up.\n"))
                 except OSError as exc:
                     self._queue.put(("warn", "  Stopped — could not delete partial file: %s\n" % exc))
-                self._queue.put(("file_progress", 0.0))
+                _emit_progress(0.0)
                 return "stopped"
 
-            if is_likely_protected(stderr_text):
+            if is_likely_protected(stderr_text, (cmd[cmd.index("-i") + 1], dst)):
                 self._queue.put((
                     "warn",
                     "  WARNING: Likely DRM-protected — skipped (exit %d, %.1fs)\n"
                     % (proc.returncode, elapsed),
                 ))
-                self._queue.put(("file_progress", 0.0))
+                _emit_progress(0.0)
                 _cleanup_partial_output()
                 return "protected"
 
@@ -1320,7 +1436,7 @@ class ConverterApp(tk.Tk):
                 "err",
                 "  ERROR: ffmpeg failed — exit %d after %.1fs\n" % (proc.returncode, elapsed),
             ))
-            self._queue.put(("file_progress", 0.0))
+            _emit_progress(0.0)
             _cleanup_partial_output()
             return "error"
         finally:
@@ -1330,26 +1446,17 @@ class ConverterApp(tk.Tk):
     def _extract_cover(self, ffmpeg, m4b, cover_path):
         """Extract cover art as JPEG using ffmpeg (best-effort)."""
         try:
-            creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0) if sys.platform == "win32" else 0
             cmd = [
                 ffmpeg, "-y", "-nostdin", "-i", m4b,
                 "-an", "-vcodec", "mjpeg", "-frames:v", "1",
                 cover_path,
             ]
-            r = subprocess.run(
-                cmd,
-                stdin=subprocess.DEVNULL,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.STDOUT,
-                text=True,
-                encoding="utf-8",
-                errors="replace",
-                creationflags=creationflags,
-                timeout=15,
-            )
+            r = run_tracked(cmd, self._track_proc, timeout=15)
             if r.returncode == 0:
                 self._queue.put(("ok", "  Cover art saved.\n"))
             else:
+                if os.path.exists(cover_path):
+                    os.remove(cover_path)
                 self._queue.put(("warn", "  No cover art found or extraction failed.\n"))
         except subprocess.TimeoutExpired:
             self._queue.put(("warn", "  Cover extraction timed out (15 s).\n"))
@@ -1387,6 +1494,9 @@ class ConverterApp(tk.Tk):
                     self._refresh_progressbar()
                     done = True
                     continue   # drain remaining messages before stopping
+                elif msg_type == "scan_done":
+                    done = True   # set first: a handler error must not keep polling
+                    self._on_scan_done(*payload)
                 elif msg_type == "status":
                     self._status_var.set(payload)
                 elif msg_type == "progress":
@@ -1406,6 +1516,7 @@ class ConverterApp(tk.Tk):
             pass
         except Exception as e:
             print(f"Warning: _poll_queue error: {e}", file=sys.stderr)
+            self._detail_log.append("UI update error: %s\n" % e)   # visible in Logs…
         if not done:
             if drained >= max_drained:
                 # Tick budget reached — come back quickly so backlog drains

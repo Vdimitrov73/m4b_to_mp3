@@ -15,6 +15,10 @@ build-exe:
     - python -m venv build_env
     - 'build_env\Scripts\python.exe -m pip install pyinstaller==6.22.3'
     - '$tag = $env:CI_COMMIT_TAG -replace "^v",""'
+    - '$app = (Select-String -Path m4b_core.py -Pattern "^APP_VERSION = .(.+).$").Matches[0].Groups[1].Value'
+    - 'if ($app -ne $tag) { throw "APP_VERSION $app in m4b_core.py does not match tag $tag." }'
+    - 'build_env\Scripts\python.exe -c "import m4b_core, inaudible_batch, install_shortcut"'
+    - 'if ($LASTEXITCODE -ne 0) { throw "Import check failed." }'
     - '$parts = $tag.Split(".")'
     - '$v = "$($parts[0]), $($parts[1]), $($parts[2]), 0"'
     - '$vs = "$($parts[0]).$($parts[1]).$($parts[2]).0"'
@@ -46,7 +50,7 @@ build-exe:
 
 release:
   stage: release
-  image: registry.gitlab.com/gitlab-org/release-cli:latest
+  image: registry.gitlab.com/gitlab-org/release-cli:v0.24.0
   needs:
     - job: build-exe
       artifacts: true
@@ -62,10 +66,10 @@ release:
 
       ### Download
       - **m4b_to_mp3_$CI_COMMIT_TAG.zip** — Windows standalone bundle (no Python required)
-      - **install_shortcut.py** — Python users: place alongside `inaudible_batch.py`, run once to create a Desktop shortcut
+      - **install_shortcut.py** — Python users: run once from the extracted source folder to create a Desktop shortcut
 
       Getting started (no Python): unzip anywhere, run `inaudible_batch.exe`.
-      Getting started (Python): place `inaudible_batch.py` in a folder, run `python install_shortcut.py`.
+      Getting started (Python): download and extract the source archive from this release, then run `python install_shortcut.py` in that folder.
 
       Requires ffmpeg installed separately. See INSTALL.md.
 

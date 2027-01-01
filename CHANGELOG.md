@@ -3,7 +3,21 @@
 All notable changes to M4B to MP3 Batch Converter are listed here, newest first.
 
 ---
-## [1.0.7] - 2026-12-24
+## v1.0.8 — 2027-01-01
+
+fix: shortcut, skip-existing, partial-output and DRM-label fixes (v1.0.8)
+
+- Desktop shortcut works when the install folder path contains spaces
+- "Skip existing MP3s" no longer skips a second book that has the same title and author as another in the batch
+- outputs are written as `.mp3.part` and renamed only when complete, so a crash cannot leave a truncated MP3 that is later skipped
+- Stop, close and the final rename retry when Windows briefly keeps the output file locked
+- failures are no longer labelled DRM-protected because a folder or file name contains "DRM" or "protected"
+- files with more than one audio stream convert (first stream is used); Normalize keeps the source sample rate
+- Stop and close now interrupt metadata probing; split-chapter progress and ETA cover the whole book; very short chapters no longer fail the book
+- unreadable folders and probe failures are shown in the log; off-screen saved window positions and damaged settings files are handled
+- CI builds from the release tag, checks the in-app version and pins third-party actions
+
+## v1.0.7 — 2026-12-24
 
 feat: reliability hardening, resizable layout, and UX improvements (v1.0.7)
 
