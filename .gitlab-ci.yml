@@ -61,6 +61,8 @@ release:
   release:
     name: "$CI_COMMIT_TAG"
     tag_name: "$CI_COMMIT_TAG"
+    # GitLab passes this text through a double-quoted shell string, so backticks
+    # would be run as commands and vanish. Use <code> for file names and commands.
     description: |
       ## M4B to MP3 Batch Converter $CI_COMMIT_TAG
 
@@ -68,8 +70,8 @@ release:
       - **m4b_to_mp3_$CI_COMMIT_TAG.zip** — Windows standalone bundle (no Python required)
       - **install_shortcut.py** — Python users: run once from the extracted source folder to create a Desktop shortcut
 
-      Getting started (no Python): unzip anywhere, run `inaudible_batch.exe`.
-      Getting started (Python): download and extract the source archive from this release, then run `python install_shortcut.py` in that folder.
+      Getting started (no Python): unzip anywhere, run <code>inaudible_batch.exe</code>.
+      Getting started (Python): download and extract the source archive from this release, then run <code>python install_shortcut.py</code> in that folder.
 
       Requires ffmpeg installed separately. See INSTALL.md.
 
