@@ -21,6 +21,9 @@ FFPROBE_EXE_DEFAULT = r"C:\ffmpeg\bin\ffprobe.exe"
 # Metadata keys that are valid tag names (used to filter ffmpeg stderr scrape).
 _KNOWN_TAG_KEYS = {"title", "artist", "author", "album", "album_artist", "performer"}
 
+# Sample rates libmp3lame can write; any other source rate is left to ffmpeg.
+_MP3_SAMPLE_RATES = {8000, 11025, 12000, 16000, 22050, 24000, 32000, 44100, 48000}
+
 
 
 # ---------------------------------------------------------------------------
@@ -78,7 +81,7 @@ def clamp_filename_base(base_dir, base, suffix_len=18):
     """Clamp `base` so base_dir + base + suffix stays within a 240-char budget.
 
     Keeps at least 16 chars of the name even if base_dir is already very
-    long, strips trailing spaces/dots after slicing, and re-applies
+    long (so a base_dir over about 206 chars can exceed the budget), strips trailing spaces/dots after slicing, and re-applies
     sanitize_filename so truncation cannot create a reserved device name.
     """
     budget = 240 - len(base_dir) - suffix_len
@@ -97,7 +100,7 @@ def clamp_filename_base(base_dir, base, suffix_len=18):
 def parse_ffprobe_json(data, m4b_path=""):
     """Parse an already-decoded ffprobe JSON dict.
 
-    Returns (tags, duration, chapters, source_bitrate, skipped);
+    Returns (tags, duration, chapters, source_bitrate, skipped, sample_rate);
     mirrors the parsing that used to live inline in
     probe_metadata_and_chapters.
     """
@@ -149,7 +152,13 @@ def parse_ffprobe_json(data, m4b_path=""):
         title = (ctags.get("title") if isinstance(ctags, dict) else None) or ("Chapter %d" % i)
         chapters.append((i, start, end, title))
 
-    return tags, duration, chapters, source_bitrate, skipped
+    # Source sample rate of the first audio stream (needed after loudnorm).
+    try:
+        sample_rate = int((data.get("streams") or [{}])[0].get("sample_rate") or 0) or None
+    except Exception:
+        sample_rate = None
+
+    return tags, duration, chapters, source_bitrate, skipped, sample_rate
 
 
 def parse_ffmpeg_tag_lines(stderr_text):
@@ -176,25 +185,56 @@ def parse_ffmpeg_tag_lines(stderr_text):
     return tags
 
 
-def probe_metadata_and_chapters(ffmpeg_path, ffprobe_path, m4b_path):
-    """Return (tags, duration_seconds, chapters, source_bitrate, skipped).
+def run_tracked(cmd, on_proc=None, timeout=30):
+    """Like subprocess.run(), but passes the live process to on_proc (then None)
+    so Stop and window close can terminate it."""
+    proc = subprocess.Popen(
+        cmd,
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0) if sys.platform == "win32" else 0,
+    )
+    if on_proc is not None:
+        on_proc(proc)
+    try:
+        out, err = proc.communicate(timeout=timeout)
+    except BaseException:
+        proc.kill()
+        proc.wait()
+        raise
+    finally:
+        if on_proc is not None:
+            on_proc(None)
+    return subprocess.CompletedProcess(cmd, proc.returncode, out, err)
+
+
+def probe_metadata_and_chapters(ffmpeg_path, ffprobe_path, m4b_path,
+                                on_proc=None, cancelled=None):
+    """Return (tags, duration_seconds, chapters, source_bitrate, skipped, sample_rate).
 
     tags           : dict of lowercase metadata tags
     duration       : float seconds or None
     chapters       : list of (index, start_sec, end_sec, title_str)
     source_bitrate : int nearest standard CBR kbps (e.g. 128), or None if
                      ffprobe is unavailable or the field is missing
-    skipped        : list of warning strings for chapters dropped as
-                     malformed or zero-length
+    skipped        : list of warning strings: chapters dropped as malformed,
+                     zero-length or starting at/after end of file, and probe
+                     failures or timeouts
+    sample_rate    : int Hz of the first audio stream, or None
+    on_proc        : optional callback that receives each probe process
+    cancelled      : optional callable; True skips the ffmpeg fallback
     """
     tags           = {}
     duration       = None
     chapters       = []
     source_bitrate = None
     skipped        = []
+    sample_rate    = None
     ffprobe_ok     = False
-
-    creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0) if sys.platform == "win32" else 0
 
     # --- primary: ffprobe JSON -------------------------------------------------
     if ffprobe_path and os.path.isfile(ffprobe_path):
@@ -205,53 +245,38 @@ def probe_metadata_and_chapters(ffmpeg_path, ffprobe_path, m4b_path):
                 "-print_format", "json",
                 "-show_format",
                 "-show_chapters",
+                "-show_streams",
+                "-select_streams", "a:0",
                 m4b_path,
             ]
-            result = subprocess.run(
-                cmd,
-                stdin=subprocess.DEVNULL,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-                text=True,
-                encoding="utf-8",
-                errors="replace",
-                creationflags=creationflags,
-                timeout=30,
-            )
+            result = run_tracked(cmd, on_proc)
             if result.returncode == 0 and result.stdout:
                 data = json.loads(result.stdout)
                 ffprobe_ok = True
-                tags, duration, chapters, source_bitrate, skipped = parse_ffprobe_json(data, m4b_path)
+                tags, duration, chapters, source_bitrate, skipped, sample_rate = parse_ffprobe_json(data, m4b_path)
+            else:
+                skipped.append("ffprobe could not read this file (exit %d) — using basic tags only." % result.returncode)
         except subprocess.TimeoutExpired:
             # ffprobe timed out — non-fatal; fall through to ffmpeg scrape
-            pass
+            skipped.append("ffprobe timed out after 30 s — using basic tags only.")
         except Exception as e:
             # ffprobe failure is non-fatal; fall through to ffmpeg scrape
+            skipped.append("ffprobe failed (%s) — using basic tags only." % e)
             print(f"Warning: ffprobe failed for {m4b_path}: {e}", file=sys.stderr)
 
     # --- fallback: scrape basic tags from ffmpeg stderr -----------------------
     # Only when ffprobe was unavailable or failed (not merely tag-less), and
     # stop at the stream/chapter section so later chapter titles never
     # overwrite the book-level tags (first occurrence wins).
-    if not ffprobe_ok:
+    if not ffprobe_ok and not (cancelled is not None and cancelled()):
         try:
-            r = subprocess.run(
-                [ffmpeg_path, "-nostdin", "-i", m4b_path],
-                stdin=subprocess.DEVNULL,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-                text=True,
-                encoding="utf-8",
-                errors="replace",
-                creationflags=creationflags,
-                timeout=30,
-            )
+            r = run_tracked([ffmpeg_path, "-nostdin", "-i", m4b_path], on_proc)
             scraped = parse_ffmpeg_tag_lines(r.stderr or "")
             for k, v in scraped.items():
                 tags.setdefault(k, v)
         except subprocess.TimeoutExpired:
             # ffmpeg scrape timed out — continue with empty tags
-            pass
+            skipped.append("ffmpeg tag read timed out after 30 s — naming from the file name.")
         except OSError as exc:
             # ffmpeg itself may not be available — non-fatal
             print(f"Warning: ffmpeg scrape failed for {m4b_path}: {exc}", file=sys.stderr)
@@ -259,7 +284,7 @@ def probe_metadata_and_chapters(ffmpeg_path, ffprobe_path, m4b_path):
             # Any other failure is non-fatal; continue with empty tags
             print(f"Warning: ffmpeg scrape failed for {m4b_path}: {e}", file=sys.stderr)
 
-    return tags, duration, chapters, source_bitrate, skipped
+    return tags, duration, chapters, source_bitrate, skipped, sample_rate
 
 
 def build_output_paths(m4b_path, tags, pattern):
@@ -297,24 +322,45 @@ def build_output_paths(m4b_path, tags, pattern):
     return mp3_path, cover_path, base
 
 
-def unique_path(path):
-    """Append ' (n)' before the extension while path exists on disk."""
-    if not os.path.exists(path):
+def _output_taken(path, claimed=()):
+    """True if path is in claimed, exists, or is being written as path + '.part'.
+
+    A '.part' file left by a crash is not locked, so it is removed here.
+    """
+    if os.path.normcase(path) in claimed or os.path.exists(path):
+        return True
+    part = path + ".part"
+    if os.path.exists(part):
+        try:
+            os.remove(part)
+        except OSError:
+            return True
+    return False
+
+
+def unique_path(path, claimed=()):
+    """Append ' (n)' before the extension while path is taken.
+
+    claimed: normcased paths reserved for other files in this batch.
+    """
+    if not _output_taken(path, claimed):
         return path
     stem, ext = os.path.splitext(path)
     n = 2
-    while os.path.exists("%s (%d)%s" % (stem, n, ext)):
+    while _output_taken("%s (%d)%s" % (stem, n, ext), claimed):
         n += 1
     return "%s (%d)%s" % (stem, n, ext)
 
 
-def is_likely_protected(text):
+def is_likely_protected(text, paths=()):
     """Heuristic: does ffmpeg output suggest a DRM-protected or unreadable file?
 
     Only the tail of the output is inspected, and indented lines (the input
     Metadata:/Duration:/Stream:/Chapter dumps) plus the Input banner line
-    are skipped, so a book title or path containing 'drm'/'protected'
-    cannot trigger a false positive on an unrelated failure.
+    are skipped. ffmpeg repeats the file paths in its error lines, so the
+    caller passes them in `paths` and they are removed before matching. A
+    title or folder containing 'drm'/'protected' therefore cannot trigger a
+    false positive on an unrelated failure.
     """
     keywords = [
         "drm",
@@ -335,6 +381,9 @@ def is_likely_protected(text):
             continue
         lines.append(ln)
     t = "\n".join(lines[-30:]).lower()
+    for p in paths:
+        if p:
+            t = t.replace(p.lower(), "")
     return any(k in t for k in keywords)
 
 
@@ -353,6 +402,13 @@ def build_ffmpeg_cmd(ffmpeg, src, dst, settings, start=None, end=None):
     # sample rate
     if settings["sample_rate"] != "source":
         cmd += ["-ar", settings["sample_rate"]]
+    elif (
+        settings["normalize"]
+        and not settings.get("split_chapters", False)
+        and settings.get("source_sample_rate") in _MP3_SAMPLE_RATES
+    ):
+        # loudnorm outputs 192 kHz; without this the MP3 becomes 48 kHz.
+        cmd += ["-ar", str(settings["source_sample_rate"])]
 
     # channels
     if settings["mono"]:
@@ -378,9 +434,9 @@ def build_ffmpeg_cmd(ffmpeg, src, dst, settings, start=None, end=None):
         else:
             cmd += ["-b:a", "128k"]
 
-    # audio stream only, metadata, and optionally chapters
+    # first audio stream only (MP3 holds exactly one), metadata, optional chapters
     cmd += [
-        "-map", "0:a",
+        "-map", "0:a:0",
         "-id3v2_version", "3",
         "-map_metadata", "0",
     ]
@@ -393,7 +449,8 @@ def build_ffmpeg_cmd(ffmpeg, src, dst, settings, start=None, end=None):
     if settings["normalize"] and not settings.get("split_chapters", False):
         cmd += ["-af", "loudnorm"]
 
-    cmd.append(dst)
+    # Explicit muxer: the runner writes to "<dst>.part", which has no .mp3 suffix.
+    cmd += ["-f", "mp3", dst]
     return cmd
 
 
