@@ -73,6 +73,22 @@ def _restorable_geometry(geometry):
     return "%dx%d" % (w, h)
 
 
+def _when_unlocked(action, *args, timeout=3.0):
+    """Run a file action, retrying while Windows reports the file as in use.
+
+    A file can stay locked for a moment after ffmpeg exits (handle release,
+    virus scanner). Re-raises the PermissionError after `timeout` seconds.
+    """
+    deadline = time.monotonic() + timeout
+    while True:
+        try:
+            return action(*args)
+        except PermissionError:
+            if time.monotonic() >= deadline:
+                raise
+            time.sleep(0.05)
+
+
 def _format_duration(seconds):
     """Format seconds as M:SS or H:MM:SS."""
     seconds = max(0, int(seconds))
@@ -980,7 +996,7 @@ class ConverterApp(tk.Tk):
         # (returncode == 0 means ffmpeg finished and the MP3 is valid).
         if proc is not None and proc.returncode != 0 and dst and os.path.exists(dst):
             try:
-                os.remove(dst)
+                _when_unlocked(os.remove, dst, timeout=1.0)
             except OSError:
                 pass
         self._save_settings()
@@ -1260,7 +1276,7 @@ class ConverterApp(tk.Tk):
             """Remove the incomplete/corrupt output file for this run, if any."""
             try:
                 if dst and os.path.exists(dst):
-                    os.remove(dst)
+                    _when_unlocked(os.remove, dst)
             except OSError as e:
                 self._queue.put(("warn",
                     "  Could not delete partial output %s: %s\n"
@@ -1383,7 +1399,7 @@ class ConverterApp(tk.Tk):
                     _emit_progress(0.0)
                     return "error"
                 try:
-                    os.replace(dst, final_dst)
+                    _when_unlocked(os.replace, dst, final_dst, timeout=10.0)
                 except OSError as exc:
                     self._queue.put(("err", "  ERROR: could not rename finished file: %s\n" % exc))
                     _cleanup_partial_output()
@@ -1397,7 +1413,7 @@ class ConverterApp(tk.Tk):
                 # Remove the partial output file left by the killed process.
                 try:
                     if dst and os.path.exists(dst):
-                        os.remove(dst)
+                        _when_unlocked(os.remove, dst)
                         self._queue.put(("warn", "  Stopped — partial file deleted: %s\n" % os.path.basename(dst)))
                     else:
                         self._queue.put(("warn", "  Stopped — no partial file to clean up.\n"))
